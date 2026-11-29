@@ -14,6 +14,7 @@ type Sales struct {
 	Product        Product         `gorm:"foreignKey:ProductID" json:"product"`
 	MemberName     string          `json:"member_name"`
 	Qty            float64         `json:"qty"`
+	ReturnedQty    float64         `gorm:"default:0" json:"returned_qty"`
 	UserID         string          `gorm:"size:100;index" json:"user_id"`
 	User           User            `gorm:"foreignKey:UserID" json:"user"`
 	Location       string          `gorm:"size:100;index" json:"location"` // Toko Utama, Toko Sudirman, Toko Paye
@@ -46,6 +47,7 @@ type SalesResponse struct {
 	UserID         string          `json:"user_id,omitempty"`
 	Location       string          `json:"location,omitempty"`
 	Qty            float64         `json:"qty,omitempty"`
+	ReturnedQty    float64         `json:"returned_qty,omitempty"`
 	HBeli          float64         `json:"h_beli,omitempty"`
 	HJual          float64         `json:"h_jual,omitempty"`
 	Discount       float64         `json:"discount,omitempty"`
@@ -119,27 +121,28 @@ type PelunasanResponse struct {
 
 // SalesTransactionGroup mengelompokkan item penjualan berdasarkan transaksi / nota (invoice)
 type SalesTransactionGroup struct {
-	Invoice         string          `json:"invoice"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	MemberName      string          `json:"member_name"`
-	UserID          string          `json:"user_id"`
-	User            User            `json:"user"`
-	Location        string          `json:"location"`
-	CustomerID      *uint           `json:"customer_id"`
-	Customer        Customer        `json:"customer"`
-	PaymentMethod   string          `json:"payment_method"`
-	AmountPaid      float64         `json:"amount_paid"`
-	TotalNetto      float64         `json:"total_netto"`
-	Change          float64         `json:"change"`
-	RemainingAmount float64         `json:"remaining_amount"`
-	IsDp            bool            `json:"is_dp"`
-	Status          string          `json:"status"`
-	Shift           *uint           `json:"shift"`
-	TotalQty        float64         `json:"total_qty"`
-	IsBon           bool            `json:"is_bon"` // <-- Tambahkan ini
-	Items           []Sales         `json:"items"`
-	PaymentMethods  []PaymentMethod `gorm:"foreignKey:SalesID" json:"payment_methods,omitempty"`
+	Invoice          string          `json:"invoice"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+	MemberName       string          `json:"member_name"`
+	UserID           string          `json:"user_id"`
+	User             User            `json:"user"`
+	Location         string          `json:"location"`
+	CustomerID       *uint           `json:"customer_id"`
+	Customer         Customer        `json:"customer"`
+	PaymentMethod    string          `json:"payment_method"`
+	AmountPaid       float64         `json:"amount_paid"`
+	TotalNetto       float64         `json:"total_netto"`
+	Change           float64         `json:"change"`
+	RemainingAmount  float64         `json:"remaining_amount"`
+	IsDp             bool            `json:"is_dp"`
+	Status           string          `json:"status"`
+	Shift            *uint           `json:"shift"`
+	TotalQty         float64         `json:"total_qty"`
+	TotalReturnedQty float64         `json:"total_returned_qty"`
+	IsBon            bool            `json:"is_bon"` // <-- Tambahkan ini
+	Items            []Sales         `json:"items"`
+	PaymentMethods   []PaymentMethod `gorm:"foreignKey:SalesID" json:"payment_methods,omitempty"`
 }
 
 // Struct untuk filter Sales

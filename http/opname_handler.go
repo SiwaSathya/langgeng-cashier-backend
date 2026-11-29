@@ -2,6 +2,7 @@ package http
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -39,8 +40,10 @@ func (h *OpnameHandler) RegisterRoutes(app fiber.Router) {
 	group.Get("/:id/live", h.LiveSession)
 	group.Get("/:id", h.GetSession)
 	group.Put("/:id/items/:product_id", h.UpdateCountItem)
+	group.Post("/:id/sync-products", h.SyncMissingProducts)
 	group.Post("/:id/upload-photo", h.UploadPhoto)
 	group.Post("/:id/submit", h.SubmitForApproval)
+	group.Post("/:id/reopen-draft", h.ReopenDraft)
 	group.Post("/:id/approve", h.ApproveSession)
 	group.Post("/:id/cancel", h.CancelSession)
 
@@ -60,20 +63,36 @@ func checkSuperadmin(c *fiber.Ctx) error {
 	return nil
 }
 
-// resolveUserID mengekstrak User ID dari JWT token, header X-User-ID, atau default SYSTEM
+// resolveUser mengekstrak User ID dan Role secara eksklusif dari JWT token yang terverifikasi (anti-spoofing header X-User-Role)
 func resolveUser(c *fiber.Ctx) (string, string) {
-	userID := strings.TrimSpace(c.Get("X-User-ID"))
-	userRole := strings.ToLower(strings.TrimSpace(c.Get("X-User-Role")))
+	if claims, ok := c.Locals("claims").(jwt.MapClaims); ok && claims != nil {
+		var userID, userRole string
+		if id, ok := claims["user_id"].(string); ok && id != "" {
+			userID = id
+		} else if idFloat, ok := claims["user_id"].(float64); ok {
+			userID = fmt.Sprintf("%.0f", idFloat)
+		}
+		if r, ok := claims["role"].(string); ok && r != "" {
+			userRole = strings.ToLower(strings.TrimSpace(r))
+		}
+		if userID == "" {
+			userID = "SYSTEM"
+		}
+		return userID, userRole
+	}
 
+	var userID, userRole string
 	authHeader := c.Get("Authorization")
 	if authHeader != "" {
-		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-		tokenStr = strings.TrimSpace(tokenStr)
+		tokenStr := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 		if tokenStr != "" {
 			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
+				if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+					return nil, fmt.Errorf("algoritma JWT tidak valid")
+				}
 				return service.GetJWTSecret(), nil
 			})
-			if err == nil && token.Valid {
+			if err == nil && token != nil && token.Valid {
 				if claims, ok := token.Claims.(jwt.MapClaims); ok {
 					if id, ok := claims["user_id"].(string); ok && id != "" {
 						userID = id
@@ -176,9 +195,7 @@ func (h *OpnameHandler) ListSessions(c *fiber.Ctx) error {
 	if page < 1 {
 		page = 1
 	}
-	if limit <= 0 {
-		limit = 20
-	}
+	limit = ClampPaginationLimit(limit, 20, 200)
 	offset := (page - 1) * limit
 
 	opnames, total, err := h.Service.ListSessions(location, status, limit, offset)
@@ -246,6 +263,9 @@ func (h *OpnameHandler) UpdateCountItem(c *fiber.Ctx) error {
 		})
 	}
 
+	userID, _ := resolveUser(c)
+	req.CountedBy = userID
+
 	item, err := h.Service.UpdateCountItem(uint(id), uint(productID), req)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -256,6 +276,36 @@ func (h *OpnameHandler) UpdateCountItem(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{
 		"message": "Hasil hitung berhasil disimpan",
 		"data":    item,
+	})
+}
+
+// POST /api/stock-opnames/:id/sync-products: Menarik produk baru yang belum ada di sesi Draft lintas hari
+func (h *OpnameHandler) SyncMissingProducts(c *fiber.Ctx) error {
+	if err := checkSuperadmin(c); err != nil {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": err.Error()})
+	}
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "ID sesi opname tidak valid",
+		})
+	}
+
+	res, err := h.Service.SyncMissingProducts(uint(id))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": err.Error(),
+		})
+	}
+
+	msg := "Tidak ada produk baru yang perlu ditambahkan"
+	if res.AddedCount > 0 {
+		msg = fmt.Sprintf("%d produk baru berhasil ditambahkan ke sesi opname", res.AddedCount)
+	}
+
+	return c.JSON(fiber.Map{
+		"message": msg,
+		"data":    res,
 	})
 }
 
@@ -274,16 +324,21 @@ func (h *OpnameHandler) UploadPhoto(c *fiber.Ctx) error {
 		}
 	}
 
-	src, err := file.Open()
+	slot, err := AcquireImageUploadSlot(c.UserContext())
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "Gagal membaca file foto: " + err.Error(),
+		return HandleUploadQueueError(c, err)
+	}
+	defer slot.Release()
+	SetUploadQueueHeaders(c, slot)
+
+	sanitized, err := SanitizeUploadedImage(file)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": err.Error(),
 		})
 	}
-	defer src.Close()
 
-	contentType := file.Header.Get("Content-Type")
-	photoURL, err := h.Storage.UploadFile(c.Context(), "opname", file.Filename, src, file.Size, contentType)
+	photoURL, err := h.Storage.UploadFile(c.Context(), "opname", "opname"+sanitized.Extension, bytes.NewReader(sanitized.Data), sanitized.Size, sanitized.ContentType)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Gagal menyimpan foto: " + err.Error(),
@@ -291,8 +346,10 @@ func (h *OpnameHandler) UploadPhoto(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(fiber.Map{
-		"message":   "Foto berhasil diunggah",
-		"photo_url": photoURL,
+		"message":       "Foto berhasil diunggah",
+		"photo_url":     photoURL,
+		"queue_waited":  slot.Waited,
+		"queue_wait_ms": slot.WaitDuration.Milliseconds(),
 	})
 }
 
@@ -324,6 +381,31 @@ func (h *OpnameHandler) SubmitForApproval(c *fiber.Ctx) error {
 	})
 }
 
+// POST /api/stock-opnames/:id/reopen-draft: Mengembalikan sesi Waiting Approval ke Draft agar bisa dilanjutkan
+func (h *OpnameHandler) ReopenDraft(c *fiber.Ctx) error {
+	if err := checkSuperadmin(c); err != nil {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": err.Error()})
+	}
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "ID sesi opname tidak valid",
+		})
+	}
+
+	opname, err := h.Service.ReopenDraft(uint(id))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": err.Error(),
+		})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Sesi dikembalikan ke status Draft untuk dilanjutkan",
+		"data":    opname,
+	})
+}
+
 // POST /api/stock-opnames/:id/approve: Menyetujui opname dan mengeksekusi penyesuaian stok cabang
 func (h *OpnameHandler) ApproveSession(c *fiber.Ctx) error {
 	if err := checkSuperadmin(c); err != nil {
@@ -336,9 +418,12 @@ func (h *OpnameHandler) ApproveSession(c *fiber.Ctx) error {
 		})
 	}
 
+	var req domain.ApproveOpnameRequest
+	_ = c.BodyParser(&req)
+
 	approverID, _ := resolveUser(c)
 
-	opname, err := h.Service.ApproveSession(uint(id), approverID)
+	opname, err := h.Service.ApproveSessionWithOptions(uint(id), approverID, req)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": err.Error(),
@@ -415,9 +500,7 @@ func (h *OpnameHandler) GetStockCard(c *fiber.Ctx) error {
 	if page < 1 {
 		page = 1
 	}
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = ClampPaginationLimit(limit, 50, 200)
 	offset := (page - 1) * limit
 
 	movements, total, err := h.Service.GetStockCard(uint(id), location, limit, offset)

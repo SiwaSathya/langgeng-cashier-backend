@@ -3,7 +3,9 @@ package http
 import (
 	"backend-cashier/domain"
 	"backend-cashier/service"
+	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -59,6 +61,15 @@ func (h *AttendanceHandler) ClockIn(c *fiber.Ctx) error {
 		})
 	}
 
+	// Anti-IDOR: karyawan non-admin hanya boleh absen masuk menggunakan user_id dari JWT sendiri
+	if uidLocal := c.Locals("user_id"); uidLocal != nil {
+		actorID := strings.TrimSpace(fmt.Sprintf("%v", uidLocal))
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+		if actorID != "" && actorID != "<nil>" && actorRole != "superadmin" && actorRole != "admin" {
+			req.UserID = actorID
+		}
+	}
+
 	result, err := h.Service.ClockIn(req)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{
@@ -80,6 +91,15 @@ func (h *AttendanceHandler) ClockOut(c *fiber.Ctx) error {
 		})
 	}
 
+	// Anti-IDOR: karyawan non-admin hanya boleh absen pulang menggunakan user_id dari JWT sendiri
+	if uidLocal := c.Locals("user_id"); uidLocal != nil {
+		actorID := strings.TrimSpace(fmt.Sprintf("%v", uidLocal))
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+		if actorID != "" && actorID != "<nil>" && actorRole != "superadmin" && actorRole != "admin" {
+			req.UserID = actorID
+		}
+	}
+
 	result, err := h.Service.ClockOut(req)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{
@@ -95,6 +115,16 @@ func (h *AttendanceHandler) ClockOut(c *fiber.Ctx) error {
 
 func (h *AttendanceHandler) GetTodayAttendance(c *fiber.Ctx) error {
 	userID := c.Params("user_id")
+	if uidLocal := c.Locals("user_id"); uidLocal != nil {
+		actorID := strings.TrimSpace(fmt.Sprintf("%v", uidLocal))
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+		if actorID != "" && actorID != "<nil>" && actorRole != "superadmin" && actorRole != "admin" && actorID != strings.TrimSpace(userID) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "Akses Ditolak: Anda hanya dapat melihat status absensi milik sendiri",
+				"code":  "BOLA_IDOR_VIOLATION",
+			})
+		}
+	}
 	status, err := h.Service.GetTodayAttendance(userID)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{
@@ -107,7 +137,11 @@ func (h *AttendanceHandler) GetTodayAttendance(c *fiber.Ctx) error {
 
 func (h *AttendanceHandler) GetAllAttendance(c *fiber.Ctx) error {
 	page, _ := strconv.Atoi(c.Query("page", "1"))
+	if page < 1 {
+		page = 1
+	}
 	limit, _ := strconv.Atoi(c.Query("limit", "10"))
+	limit = ClampPaginationLimit(limit, 10, 200)
 	shift, _ := strconv.Atoi(c.Query("shift", "0"))
 
 	filter := domain.AttendanceFilter{

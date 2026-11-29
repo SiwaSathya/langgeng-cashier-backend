@@ -92,6 +92,14 @@ func (h *TransactionHandler) RegisterRoutes(app *fiber.App) {
 
 	api.Post("/expenditure", h.CreateExpenditure)
 	api.Get("/expenditure", h.GetExpenditure)
+	// --- INBOX PERSETUJUAN (HAPUS PENJUALAN & RINGKASAN PENDING) — WAJIB sebelum /sales/:id ---
+	api.Get("/approvals/summary", h.GetApprovalSummary)
+	api.Get("/sales/delete-requests", h.ListSalesDeleteRequests)
+	api.Post("/sales/delete-requests", h.CreateSalesDeleteRequest)
+	api.Post("/sales/delete-requests/:reqId/approve", h.ApproveSalesDeleteRequest)
+	api.Post("/sales/delete-requests/:reqId/reject", h.RejectSalesDeleteRequest)
+	api.Post("/sales/delete-requests/:reqId/cancel", h.CancelSalesDeleteRequest)
+
 	api.Put("/sales/:id", h.PutPelunasanSales)
 	api.Put("/sales/pelunasan/:invoice", h.PutPelunasanSales)
 	api.Put("/sales/invoice/:invoice/pelunasan", h.PutPelunasanSales)
@@ -263,6 +271,19 @@ func (h *TransactionHandler) CreateSales(c *fiber.Ctx) error {
 		}
 	}
 
+	// Anti-Spoofing Identitas Kasir: untuk non-admin, selalu pakai UserID dari JWT terverifikasi
+	if uidLocal := c.Locals("user_id"); uidLocal != nil {
+		actorID := strings.TrimSpace(fmt.Sprintf("%v", uidLocal))
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+		if actorID != "" && actorID != "<nil>" {
+			if actorRole != "superadmin" && actorRole != "admin" {
+				txReq.UserID = actorID
+			} else if strings.TrimSpace(txReq.UserID) == "" {
+				txReq.UserID = actorID
+			}
+		}
+	}
+
 	result, err := h.Service.CreateSales(txReq)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": err.Error()})
@@ -339,9 +360,7 @@ func (h *TransactionHandler) GetSales(c *fiber.Ctx) error {
 
 	isPaginated := c.Query("page") != "" || c.Query("limit") != ""
 	if isPaginated {
-		if filter.Limit <= 0 {
-			filter.Limit = 20
-		}
+		filter.Limit = ClampPaginationLimit(filter.Limit, 20, 500)
 		if filter.Page <= 0 {
 			filter.Page = 1
 		}
@@ -516,6 +535,46 @@ func (h *TransactionHandler) GetCurrentShift(
 	)
 }
 
+func salesDeleteReqErrorStatus(err error) int {
+	if err == nil {
+		return fiber.StatusOK
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "akses ditolak") {
+		return fiber.StatusForbidden
+	}
+	if strings.Contains(msg, "tidak ditemukan") {
+		return fiber.StatusNotFound
+	}
+	return fiber.StatusBadRequest
+}
+
+func (h *TransactionHandler) resolveVerifiedActor(c *fiber.Ctx) (domain.EditRequestActor, error) {
+	claims, errClaims := h.parseClaims(c)
+	if h.AuthService != nil && errClaims != nil {
+		return domain.EditRequestActor{}, errClaims
+	}
+	actor := extractEditRequestActor(c)
+	if claims != nil {
+		if actor.UserID == "" {
+			actor.UserID = cleanClaimString(claims["user_id"])
+		}
+		if actor.Name == "" {
+			actor.Name = cleanClaimString(claims["name"])
+			if actor.Name == "" {
+				actor.Name = cleanClaimString(claims["username"])
+			}
+		}
+		if actor.Role == "" {
+			actor.Role = cleanClaimString(claims["role"])
+		}
+		if actor.Location == "" {
+			actor.Location = cleanClaimString(claims["location"])
+		}
+	}
+	return actor, nil
+}
+
 func (h *TransactionHandler) DeleteSales(c *fiber.Ctx) error {
 	identifier := c.Params("id")
 	if identifier == "" {
@@ -527,45 +586,62 @@ func (h *TransactionHandler) DeleteSales(c *fiber.Ctx) error {
 		})
 	}
 
-	// 1. Verifikasi Keamanan IDOR / BOLA (Broken Object Level Authorization)
-	claims, errClaims := h.parseClaims(c)
-	if h.AuthService != nil && errClaims != nil {
+	// 1. Verifikasi otentikasi & identitas aktor dari JWT
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"error": "Otentikasi diperlukan untuk membatalkan nota transaksi: " + errClaims.Error(),
+			"error": "Otentikasi diperlukan untuk membatalkan nota transaksi: " + errAuth.Error(),
 			"code":  "AUTH_REQUIRED",
 		})
 	}
 
-	if claims != nil {
-		userRole := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", claims["role"])))
-		normalizedRole := strings.ReplaceAll(strings.ReplaceAll(userRole, "-", ""), "_", "")
-		if normalizedRole != "superadmin" && normalizedRole != "admin" {
-			userLocation := strings.TrimSpace(fmt.Sprintf("%v", claims["location"]))
-			if userLocation == "" || strings.EqualFold(userLocation, "Pusat") {
-				userLocation = "Toko Utama"
-			}
-
-			sale, errSale := h.Service.GetSaleByIdentifier(identifier)
-			if errSale != nil {
-				return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
-					"error": "Data transaksi tidak ditemukan",
-				})
-			}
-
-			saleLoc := strings.TrimSpace(sale.Location)
-			if saleLoc == "" || strings.EqualFold(saleLoc, "Pusat") {
-				saleLoc = "Toko Utama"
-			}
-
-			if !strings.EqualFold(saleLoc, userLocation) {
-				return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-					"error": fmt.Sprintf("Akses Ditolak (BOLA/IDOR Prevention): Anda tidak memiliki izin untuk membatalkan nota dari lokasi cabang lain (%s)", sale.Location),
-					"code":  "BOLA_IDOR_VIOLATION",
-				})
-			}
+	// 2. Jika terautentikasi: jalankan alur Approval Workflow (Admin/SuperAdmin = auto-approve, Kasir/Super-Kasir = Pending Inbox)
+	if actor.Role != "" {
+		if !service.CanRequestSalesDeleteOrRetur(actor.Role) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "Akses ditolak: role Anda tidak memiliki izin menghapus atau mengajukan penghapusan penjualan",
+			})
 		}
+
+		var payload domain.CreateSalesDeleteRequestPayload
+		_ = c.BodyParser(&payload)
+		reason := strings.TrimSpace(payload.Reason)
+		if reason == "" {
+			reason = strings.TrimSpace(c.Query("reason"))
+		}
+		if !service.IsAutoApproveEditRole(actor.Role) && len(reason) < 3 {
+			nameLabel := actor.Name
+			if nameLabel == "" {
+				nameLabel = actor.Role
+			}
+			reason = "Pengajuan penghapusan transaksi oleh " + nameLabel
+		}
+
+		reqRecord, err := h.Service.CreateSalesDeleteRequest(identifier, reason, actor)
+		if err != nil {
+			return c.Status(salesDeleteReqErrorStatus(err)).JSON(fiber.Map{
+				"error": err.Error(),
+			})
+		}
+
+		if reqRecord.Status == "Pending" {
+			return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+				"message":          "Pengajuan penghapusan penjualan telah dikirim ke Inbox Admin / Super Admin untuk persetujuan",
+				"pending_approval": true,
+				"auto_approved":    false,
+				"data":             reqRecord,
+			})
+		}
+
+		return c.JSON(fiber.Map{
+			"message":          "Transaksi berhasil dibatalkan dan seluruh stok produk telah dikembalikan",
+			"pending_approval": false,
+			"auto_approved":    true,
+			"data":             reqRecord,
+		})
 	}
 
+	// Fallback khusus unit test terisolasi tanpa AuthService
 	if err := h.Service.DeleteSales(identifier); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": err.Error(),
@@ -574,6 +650,176 @@ func (h *TransactionHandler) DeleteSales(c *fiber.Ctx) error {
 
 	return c.JSON(fiber.Map{
 		"message": "Transaksi berhasil dibatalkan dan seluruh stok produk telah dikembalikan",
+	})
+}
+
+// GetApprovalSummary mengembalikan ringkasan jumlah pengajuan Pending (Hapus Penjualan + Retur)
+func (h *TransactionHandler) GetApprovalSummary(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	summary, err := h.Service.GetPendingApprovalSummary(actor)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(summary)
+}
+
+// ListSalesDeleteRequests mengambil daftar pengajuan hapus penjualan beserta ringkasan status
+func (h *TransactionHandler) ListSalesDeleteRequests(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	page, _ := strconv.Atoi(c.Query("page", "1"))
+	limit, _ := strconv.Atoi(c.Query("limit", "50"))
+
+	filter := domain.SalesDeleteRequestFilter{
+		Status:        strings.TrimSpace(c.Query("status")),
+		Location:      strings.TrimSpace(c.Query("location")),
+		Search:        strings.TrimSpace(c.Query("search")),
+		RequestedByID: strings.TrimSpace(c.Query("requested_by_id")),
+		Page:          page,
+		Limit:         limit,
+	}
+
+	list, total, summary, err := h.Service.ListSalesDeleteRequests(filter, actor)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"data":    list,
+		"total":   total,
+		"page":    page,
+		"limit":   limit,
+		"summary": summary,
+	})
+}
+
+// CreateSalesDeleteRequest membuat pengajuan hapus penjualan (atau langsung auto-approve untuk Admin/Super Admin)
+func (h *TransactionHandler) CreateSalesDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	var payload domain.CreateSalesDeleteRequestPayload
+	if err := c.BodyParser(&payload); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "Format data pengajuan hapus penjualan tidak valid: " + err.Error(),
+		})
+	}
+
+	reqRecord, err := h.Service.CreateSalesDeleteRequest(payload.Invoice, payload.Reason, actor)
+	if err != nil {
+		return c.Status(salesDeleteReqErrorStatus(err)).JSON(fiber.Map{
+			"error": err.Error(),
+		})
+	}
+
+	if reqRecord.Status == "Pending" {
+		return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+			"message":          "Pengajuan penghapusan penjualan telah dikirim ke Inbox Admin / Super Admin untuk persetujuan",
+			"pending_approval": true,
+			"auto_approved":    false,
+			"data":             reqRecord,
+		})
+	}
+
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{
+		"message":          "Transaksi berhasil dihapus (Auto-Approved) dan seluruh stok produk telah dikembalikan",
+		"pending_approval": false,
+		"auto_approved":    true,
+		"data":             reqRecord,
+	})
+}
+
+// ApproveSalesDeleteRequest menyetujui pengajuan hapus penjualan (Admin / Super Admin)
+func (h *TransactionHandler) ApproveSalesDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+	if !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak menyetujui penghapusan penjualan",
+		})
+	}
+
+	reqID, err := strconv.Atoi(c.Params("reqId"))
+	if err != nil || reqID <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID pengajuan tidak valid"})
+	}
+
+	var payload domain.ReviewApprovalPayload
+	_ = c.BodyParser(&payload)
+
+	result, err := h.Service.ApproveSalesDeleteRequest(uint(reqID), payload.ReviewNote, actor)
+	if err != nil {
+		return c.Status(salesDeleteReqErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Pengajuan hapus penjualan disetujui. Nota telah dihapus dan stok produk telah dikembalikan.",
+		"data":    result,
+	})
+}
+
+// RejectSalesDeleteRequest menolak pengajuan hapus penjualan (Admin / Super Admin)
+func (h *TransactionHandler) RejectSalesDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+	if !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak menolak penghapusan penjualan",
+		})
+	}
+
+	reqID, err := strconv.Atoi(c.Params("reqId"))
+	if err != nil || reqID <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID pengajuan tidak valid"})
+	}
+
+	var payload domain.ReviewApprovalPayload
+	_ = c.BodyParser(&payload)
+
+	result, err := h.Service.RejectSalesDeleteRequest(uint(reqID), payload.ReviewNote, actor)
+	if err != nil {
+		return c.Status(salesDeleteReqErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Pengajuan hapus penjualan telah ditolak. Nota transaksi tetap utuh.",
+		"data":    result,
+	})
+}
+
+// CancelSalesDeleteRequest membatalkan pengajuan hapus yang masih Pending
+func (h *TransactionHandler) CancelSalesDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	reqID, err := strconv.Atoi(c.Params("reqId"))
+	if err != nil || reqID <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID pengajuan tidak valid"})
+	}
+
+	result, err := h.Service.CancelSalesDeleteRequest(uint(reqID), actor)
+	if err != nil {
+		return c.Status(salesDeleteReqErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Pengajuan penghapusan penjualan berhasil dibatalkan.",
+		"data":    result,
 	})
 }
 

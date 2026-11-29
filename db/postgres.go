@@ -34,7 +34,7 @@ func New() {
 
 	if e != nil {
 		golog.Slack.Error("Failed to connect to database", e)
-		log.Println(dsn)
+		log.Printf("[Database] Gagal terhubung ke PostgreSQL %s:%s/%s", os.Getenv("DB_HOST"), os.Getenv("DB_PORT"), os.Getenv("DB_DATABASE"))
 		log.Fatal(e)
 	}
 
@@ -90,10 +90,47 @@ func RegisterTableToMigrate(db *gorm.DB) {
 		&domain.StockOpnameItem{},
 		&domain.UserActivityLog{},
 		&domain.RevokedToken{},
+		&domain.ProductEditRequest{},
+		&domain.SalesDeleteRequest{},
 	)
 
 	if e != nil {
 		golog.Slack.Error("Failed to run migration", e)
 		log.Fatal(e)
 	}
+
+	// Backfill aman untuk data retur historis agar tetap berstatus Approved dan qty_retur valid
+	_ = db.Exec("UPDATE returs SET approval_status = 'Approved' WHERE approval_status IS NULL OR approval_status = '';")
+	_ = db.Exec("UPDATE returs SET qty_retur = 1 WHERE qty_retur IS NULL OR qty_retur <= 0;")
+
+	// Backfill aman untuk Stock Opname yang sudah Completed & sesi Draft yang sedang berlangsung saat deploy:
+	// Memastikan progres item yang sudah pernah dihitung tim SO sebelum deploy tetap terbaca sebagai is_counted = true
+	_ = db.Exec(`
+		UPDATE stock_opname_items soi
+		SET is_counted = true, counted_at = COALESCE(soi.counted_at, soi.updated_at)
+		FROM stock_opnames so
+		WHERE soi.stock_opname_id = so.id
+		  AND so.status = 'Completed'
+		  AND soi.is_counted = false
+		  AND soi.skipped = false;
+	`)
+	_ = db.Exec(`
+		UPDATE stock_opname_items
+		SET is_counted = true, counted_at = COALESCE(counted_at, updated_at)
+		WHERE is_counted = false
+		  AND (
+			updated_at > created_at + INTERVAL '2 seconds'
+			OR ABS(discrepancy_qty) > 0.0001
+			OR COALESCE(photo_url, '') <> ''
+			OR COALESCE(notes, '') <> ''
+			OR (COALESCE(reason, '') <> '' AND reason <> 'Cocok')
+		  );
+	`)
+	_ = db.Exec(`
+		UPDATE stock_opnames so
+		SET total_counted = COALESCE((
+			SELECT COUNT(*) FROM stock_opname_items soi
+			WHERE soi.stock_opname_id = so.id AND soi.deleted_at IS NULL AND soi.is_counted = true
+		), 0);
+	`)
 }

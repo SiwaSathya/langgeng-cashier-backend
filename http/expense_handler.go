@@ -92,6 +92,21 @@ func (h *ExpenseHandler) Create(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"status": "error", "message": "Format data tidak valid"})
 	}
 
+	// Paksa identitas user & lokasi cabang dari JWT untuk role non-admin/non-akuntan
+	if uidLocal := c.Locals("user_id"); uidLocal != nil {
+		actorID := strings.TrimSpace(fmt.Sprintf("%v", uidLocal))
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+		actorLoc := NormalizeStoreLocation(fmt.Sprintf("%v", c.Locals("user_location")))
+		if actorRole != "superadmin" && actorRole != "admin" && actorRole != "akuntan" {
+			if actorID != "" && actorID != "<nil>" {
+				req.UserID = actorID
+			}
+			req.Location = actorLoc
+		} else if req.UserID == "" && actorID != "" && actorID != "<nil>" {
+			req.UserID = actorID
+		}
+	}
+
 	expense := &domain.Expense{
 		Nota:      req.Nota,
 		Tanggal:   req.Tanggal,
@@ -112,7 +127,11 @@ func (h *ExpenseHandler) Create(c *fiber.Ctx) error {
 
 func (h *ExpenseHandler) GetAll(c *fiber.Ctx) error {
 	page, _ := strconv.Atoi(c.Query("page", "1"))
+	if page < 1 {
+		page = 1
+	}
 	limit, _ := strconv.Atoi(c.Query("limit", "10"))
+	limit = ClampPaginationLimit(limit, 10, 500)
 	search := c.Query("search", "")
 	location := c.Query("location", "")
 	shift := c.Query("shift", "")
@@ -143,11 +162,43 @@ func (h *ExpenseHandler) GetByID(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"status": "success", "data": expense})
 }
 
+func (h *ExpenseHandler) authorizeExpenseBranch(c *fiber.Ctx, id string) error {
+	roleVal := c.Locals("user_role")
+	if roleVal == nil {
+		return nil
+	}
+	actorRole := NormalizeUserRole(fmt.Sprintf("%v", roleVal))
+	if actorRole == "superadmin" || actorRole == "admin" || actorRole == "akuntan" {
+		return nil
+	}
+	existing, err := h.Service.GetByID(id)
+	if err != nil {
+		return nil
+	}
+	actorLoc := NormalizeStoreLocation(fmt.Sprintf("%v", c.Locals("user_location")))
+	expLoc := NormalizeStoreLocation(existing.Location)
+	if !strings.EqualFold(expLoc, actorLoc) {
+		return fmt.Errorf("Akses Ditolak (BOLA/IDOR Prevention): Anda tidak memiliki izin memodifikasi pengeluaran cabang lain (%s)", existing.Location)
+	}
+	return nil
+}
+
 func (h *ExpenseHandler) Update(c *fiber.Ctx) error {
 	id := c.Params("id")
+	if err := h.authorizeExpenseBranch(c, id); err != nil {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"status": "error", "error": err.Error(), "message": err.Error(), "code": "BOLA_IDOR_VIOLATION"})
+	}
+
 	var req domain.ExpenseRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(400).JSON(fiber.Map{"status": "error", "message": "Format data tidak valid"})
+	}
+
+	if roleVal := c.Locals("user_role"); roleVal != nil {
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", roleVal))
+		if actorRole != "superadmin" && actorRole != "admin" && actorRole != "akuntan" {
+			req.Location = NormalizeStoreLocation(fmt.Sprintf("%v", c.Locals("user_location")))
+		}
 	}
 
 	input := &domain.Expense{
@@ -170,6 +221,9 @@ func (h *ExpenseHandler) Update(c *fiber.Ctx) error {
 
 func (h *ExpenseHandler) Delete(c *fiber.Ctx) error {
 	id := c.Params("id")
+	if err := h.authorizeExpenseBranch(c, id); err != nil {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"status": "error", "error": err.Error(), "message": err.Error(), "code": "BOLA_IDOR_VIOLATION"})
+	}
 	if err := h.Service.DeleteExpense(id); err != nil {
 		return c.Status(500).JSON(fiber.Map{"status": "error", "message": err.Error()})
 	}

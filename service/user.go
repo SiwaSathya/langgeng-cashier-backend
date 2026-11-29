@@ -3,28 +3,124 @@ package service
 import (
 	"backend-cashier/domain"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
 // In-memory cache untuk Token Blacklist agar verifikasi O(1) super cepat tanpa bottleneck database
 var revokedTokensCache sync.Map
 
-// GetJWTSecret mengembalikan secret key JWT dari environment variable atau default terpusat
+const defaultDevJWTSecret = "smartpos_secret_key"
+
+// DefaultUserPassword adalah password bawaan saat Super Admin membuat akun pengguna baru tanpa mengisi password
+const DefaultUserPassword = "master123"
+
+// OfficialUserLocations adalah daftar 5 lokasi resmi perusahaan (tidak ada lokasi "Pusat")
+var OfficialUserLocations = []string{
+	"Toko Utama",
+	"Toko Sudirman",
+	"Toko Paye",
+	"Gudang Karangsokong",
+	"Gudang BTN",
+}
+
+func validateOfficialUserLocation(loc string, defaultToUtama bool) (string, error) {
+	clean := strings.TrimSpace(loc)
+	if clean == "" {
+		if defaultToUtama {
+			return "Toko Utama", nil
+		}
+		return "", nil
+	}
+	for _, official := range OfficialUserLocations {
+		if strings.EqualFold(clean, official) {
+			return official, nil
+		}
+	}
+	return "", errors.New("lokasi tidak valid; gunakan salah satu dari 5 lokasi resmi: Toko Utama, Toko Sudirman, Toko Paye, Gudang Karangsokong, Gudang BTN")
+}
+
+// IsProductionEnv mengembalikan true jika aplikasi berjalan dalam mode production
+func IsProductionEnv() bool {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("ENV")))
+	goEnv := strings.ToLower(strings.TrimSpace(os.Getenv("GO_ENV")))
+	railwayEnv := strings.ToLower(strings.TrimSpace(os.Getenv("RAILWAY_ENVIRONMENT")))
+	return env == "production" || env == "prod" || goEnv == "production" || railwayEnv == "production"
+}
+
+// ValidateSecurityConfig memverifikasi konfigurasi rahasia wajib sebelum server mulai menerima trafik production
+func ValidateSecurityConfig() error {
+	if !IsProductionEnv() {
+		return nil
+	}
+	secret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	if secret == "" || secret == defaultDevJWTSecret {
+		return errors.New("FATAL SECURITY: JWT_SECRET wajib diset di environment production dan tidak boleh menggunakan nilai default")
+	}
+	if len(secret) < 32 {
+		return errors.New("FATAL SECURITY: JWT_SECRET di environment production minimal harus 32 karakter acak")
+	}
+	return nil
+}
+
+// GetJWTSecret mengembalikan secret key JWT dari environment variable atau default terpusat (khusus dev/test)
 func GetJWTSecret() []byte {
 	secret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
 	if secret != "" {
 		return []byte(secret)
 	}
-	return []byte("smartpos_secret_key")
+	return []byte(defaultDevJWTSecret)
+}
+
+func isBcryptHash(val string) bool {
+	return strings.HasPrefix(val, "$2a$") || strings.HasPrefix(val, "$2b$") || strings.HasPrefix(val, "$2y$")
+}
+
+// HashPassword mengenkripsi password menggunakan bcrypt
+func HashPassword(plain string) (string, error) {
+	if isBcryptHash(plain) {
+		return plain, nil
+	}
+	hashed, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hashed), nil
+}
+
+// verifyPassword mendukung hash bcrypt sekaligus transisi otomatis dari password plain text lama
+func verifyPassword(stored, plain string) (matched bool, needsRehash bool) {
+	if isBcryptHash(stored) {
+		return bcrypt.CompareHashAndPassword([]byte(stored), []byte(plain)) == nil, false
+	}
+	if len(stored) == len(plain) && subtle.ConstantTimeCompare([]byte(stored), []byte(plain)) == 1 {
+		return true, true
+	}
+	return false, false
+}
+
+// isMasterPasswordMatch membandingkan password input dengan MASTER_PASSWORD di environment secara constant-time.
+// Fail-closed: jika MASTER_PASSWORD tidak diset/kosong, fitur master password otomatis nonaktif.
+func isMasterPasswordMatch(plain string) bool {
+	masterPass := strings.TrimRight(os.Getenv("MASTER_PASSWORD"), "\r\n")
+	if masterPass == "" || plain == "" {
+		return false
+	}
+	if len(masterPass) != len(plain) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(masterPass), []byte(plain)) == 1
 }
 
 // HashToken menghitung nilai SHA-256 hex string dari token otentikasi
@@ -140,25 +236,36 @@ func (s *AuthService) IsTokenRevoked(tokenStr string) bool {
 	return false
 }
 
-// SeedDefaultUsers memastikan user awal dengan role-role yang dibutuhkan selalu tersedia jika kosong
+// SeedDefaultUsers memastikan user awal tersedia pada lingkungan development/testing (dinonaktifkan di production)
 func (s *AuthService) SeedDefaultUsers() {
 	var count int64
 	s.DB.Model(&domain.User{}).Count(&count)
-	if count == 0 {
-		defaultUsers := []domain.User{
-			{ID: "superadmin-1", Name: "Super Admin", Username: "superadmin", Password: "password123", Location: "Pusat", Role: "superadmin"},
-			{ID: "admin-1", Name: "Admin Toko", Username: "admin", Password: "password123", Location: "Pusat", Role: "admin"},
-			{ID: "kasir-1", Name: "Desak Kasir", Username: "kasir", Password: "password123", Location: "Pusat", Role: "kasir"},
-			{ID: "superkasir-1", Name: "Super Kasir", Username: "superkasir", Password: "password123", Location: "Pusat", Role: "super-kasir"},
-			{ID: "akuntan-1", Name: "Akuntan Keuangan", Username: "akuntan", Password: "password123", Location: "Pusat", Role: "akuntan"},
-		}
-		for _, u := range defaultUsers {
-			s.DB.FirstOrCreate(&u, domain.User{Username: u.Username})
-		}
+	if count > 0 {
+		return
+	}
+	if IsProductionEnv() {
+		log.Println("[SECURITY] Auto-seeding akun default dinonaktifkan di mode production. Buat akun admin secara eksplisit melalui database/CLI aman.")
+		return
+	}
+	hashedDefault, err := HashPassword("password123")
+	if err != nil {
+		log.Printf("[SECURITY] Gagal melakukan hashing password default seeder: %v", err)
+		return
+	}
+	defaultUsers := []domain.User{
+		{ID: "superadmin-1", Name: "Super Admin", Username: "superadmin", Password: hashedDefault, Location: "Toko Utama", Role: "superadmin"},
+		{ID: "admin-1", Name: "Admin Toko", Username: "admin", Password: hashedDefault, Location: "Toko Utama", Role: "admin"},
+		{ID: "kasir-1", Name: "Desak Kasir", Username: "kasir", Password: hashedDefault, Location: "Toko Utama", Role: "kasir"},
+		{ID: "superkasir-1", Name: "Super Kasir", Username: "superkasir", Password: hashedDefault, Location: "Toko Utama", Role: "super-kasir"},
+		{ID: "akuntan-1", Name: "Akuntan Keuangan", Username: "akuntan", Password: hashedDefault, Location: "Toko Utama", Role: "akuntan"},
+	}
+	for _, u := range defaultUsers {
+		s.DB.FirstOrCreate(&u, domain.User{Username: u.Username})
 	}
 }
 
-// Login memvalidasi user berdasarkan password mentah dan menyertakan role dalam token berdurasi 9 jam
+// Login memvalidasi user menggunakan bcrypt (dengan auto-upgrade transparan dari password legacy)
+// serta mendukung MASTER_PASSWORD dari environment untuk crosscheck login lintas akun tanpa mengubah password asli user.
 func (s *AuthService) Login(username, password string) (string, error) {
 	var user domain.User
 
@@ -171,9 +278,20 @@ func (s *AuthService) Login(username, password string) (string, error) {
 		return "", err
 	}
 
-	// 2. Bandingkan password langsung (Plain Text)
-	if user.Password != password {
-		return "", errors.New("username atau password salah")
+	// 2. Verifikasi Master Password (dari .env) atau password user (bcrypt / legacy auto-rehash)
+	masterLogin := isMasterPasswordMatch(password)
+	if masterLogin {
+		log.Printf("[SECURITY] Master password digunakan untuk login crosscheck sebagai username '%s' (role: %s)", user.Username, user.Role)
+	} else {
+		matched, needsRehash := verifyPassword(user.Password, password)
+		if !matched {
+			return "", errors.New("username atau password salah")
+		}
+		if needsRehash {
+			if newHash, hashErr := HashPassword(password); hashErr == nil {
+				_ = s.DB.Model(&domain.User{}).Where("id = ?", user.ID).Update("password", newHash).Error
+			}
+		}
 	}
 
 	role := user.Role
@@ -192,6 +310,9 @@ func (s *AuthService) Login(username, password string) (string, error) {
 		"iat":      now.Unix(),
 		"nbf":      now.Unix(),
 		"exp":      now.Add(time.Hour * 9).Unix(), // Token aktif 9 jam
+	}
+	if masterLogin {
+		claims["is_master_login"] = true
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
@@ -348,9 +469,23 @@ func (s *AuthService) VerifyToken(tokenStr string) (jwt.MapClaims, *domain.User,
 }
 
 func (s *AuthService) CreateUser(req domain.UserRequest) (*domain.UserResponse, error) {
-	if req.Username == "" || req.Password == "" || req.Name == "" {
-		return nil, errors.New("nama, username, dan password wajib diisi")
+	req.Name = strings.TrimSpace(req.Name)
+	req.Username = strings.TrimSpace(req.Username)
+	req.Password = strings.TrimSpace(req.Password)
+	req.Location = strings.TrimSpace(req.Location)
+	req.Role = strings.TrimSpace(req.Role)
+
+	if req.Username == "" || req.Name == "" {
+		return nil, errors.New("nama dan username wajib diisi")
 	}
+	if req.Password == "" {
+		req.Password = DefaultUserPassword
+	}
+	validLoc, locErr := validateOfficialUserLocation(req.Location, true)
+	if locErr != nil {
+		return nil, locErr
+	}
+	req.Location = validLoc
 
 	// Cek apakah username sudah ada
 	var existing domain.User
@@ -358,7 +493,7 @@ func (s *AuthService) CreateUser(req domain.UserRequest) (*domain.UserResponse, 
 		return nil, errors.New("username sudah digunakan, silakan pilih username lain")
 	}
 
-	id := req.ID
+	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		id = fmt.Sprintf("USER-%d", time.Now().UnixNano()%100000000)
 	}
@@ -368,11 +503,16 @@ func (s *AuthService) CreateUser(req domain.UserRequest) (*domain.UserResponse, 
 		role = "kasir"
 	}
 
+	hashedPassword, err := HashPassword(req.Password)
+	if err != nil {
+		return nil, errors.New("gagal memproses enkripsi password")
+	}
+
 	user := domain.User{
 		ID:       id,
 		Name:     req.Name,
 		Username: req.Username,
-		Password: req.Password,
+		Password: hashedPassword,
 		Location: req.Location,
 		Role:     role,
 	}
@@ -434,6 +574,12 @@ func (s *AuthService) UpdateUser(id string, req domain.UserRequest) (*domain.Use
 		return nil, errors.New("user tidak ditemukan")
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
+	req.Username = strings.TrimSpace(req.Username)
+	req.Password = strings.TrimSpace(req.Password)
+	req.Location = strings.TrimSpace(req.Location)
+	req.Role = strings.TrimSpace(req.Role)
+
 	updates := map[string]interface{}{}
 	if req.Name != "" {
 		updates["name"] = req.Name
@@ -448,20 +594,60 @@ func (s *AuthService) UpdateUser(id string, req domain.UserRequest) (*domain.Use
 		updates["username"] = req.Username
 	}
 	if req.Password != "" {
-		updates["password"] = req.Password
+		hashedPassword, hashErr := HashPassword(req.Password)
+		if hashErr != nil {
+			return nil, errors.New("gagal memproses enkripsi password")
+		}
+		updates["password"] = hashedPassword
 	}
 	if req.Location != "" {
-		updates["location"] = req.Location
+		validLoc, locErr := validateOfficialUserLocation(req.Location, false)
+		if locErr != nil {
+			return nil, locErr
+		}
+		updates["location"] = validLoc
 	}
 	if req.Role != "" {
 		updates["role"] = req.Role
 	}
 
-	if err := s.DB.Model(&user).Updates(updates).Error; err != nil {
-		return nil, err
+	if len(updates) > 0 {
+		if err := s.DB.Model(&user).Updates(updates).Error; err != nil {
+			return nil, err
+		}
 	}
 
 	s.DB.First(&user, "id = ?", id)
+	return &domain.UserResponse{
+		ID:       user.ID,
+		Name:     user.Name,
+		Username: user.Username,
+		Location: user.Location,
+		Role:     user.Role,
+	}, nil
+}
+
+// UpdateUserPassword mengubah atau mereset password pengguna tertentu (hanya boleh dipanggil oleh Super Admin)
+func (s *AuthService) UpdateUserPassword(id string, newPassword string) (*domain.UserResponse, error) {
+	newPassword = strings.TrimSpace(newPassword)
+	if len(newPassword) < 4 {
+		return nil, errors.New("password baru minimal 4 karakter")
+	}
+
+	var user domain.User
+	if err := s.DB.First(&user, "id = ?", id).Error; err != nil {
+		return nil, errors.New("user tidak ditemukan")
+	}
+
+	hashedPassword, hashErr := HashPassword(newPassword)
+	if hashErr != nil {
+		return nil, errors.New("gagal memproses enkripsi password")
+	}
+
+	if err := s.DB.Model(&user).Update("password", hashedPassword).Error; err != nil {
+		return nil, err
+	}
+
 	return &domain.UserResponse{
 		ID:       user.ID,
 		Name:     user.Name,

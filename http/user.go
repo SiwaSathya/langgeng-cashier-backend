@@ -19,6 +19,12 @@ type LoginRequest struct {
 	Password string `json:"password" example:"password123"`
 }
 
+// UpdatePasswordRequest menampung payload khusus ubah / reset password oleh Super Admin
+type UpdatePasswordRequest struct {
+	Password     string `json:"password"`
+	ResetDefault bool   `json:"reset_default"`
+}
+
 type AuthHandler struct {
 	Service         *service.AuthService
 	LogService      *service.UserLogService
@@ -42,10 +48,11 @@ func (h *AuthHandler) RegisterRoutes(app *fiber.App) {
 	api.Post("/auth/refresh", h.RefreshToken)
 	api.Get("/auth/verify", h.VerifyToken)
 	api.Get("/users", RequireRoles(h.Service), h.GetAllUsers)
-	api.Post("/users", RequireRoles(h.Service, "superadmin", "admin"), h.CreateUser)
+	api.Post("/users", RequireRoles(h.Service, "superadmin"), h.CreateUser)
 	api.Get("/users/:id", RequireRoles(h.Service), h.GetUserByID)
-	api.Put("/users/:id", RequireRoles(h.Service, "superadmin", "admin"), h.UpdateUser)
-	api.Delete("/users/:id", RequireRoles(h.Service, "superadmin", "admin"), h.DeleteUser)
+	api.Put("/users/:id", RequireRoles(h.Service, "superadmin"), h.UpdateUser)
+	api.Put("/users/:id/password", RequireRoles(h.Service, "superadmin"), h.UpdateUserPassword)
+	api.Delete("/users/:id", RequireRoles(h.Service, "superadmin"), h.DeleteUser)
 
 	// Endpoint User Activity Logs (Dilindungi Otorisasi Super Admin & Admin)
 	api.Get("/user-logs", RequireRoles(h.Service, "superadmin", "admin"), h.GetUserLogs)
@@ -103,14 +110,13 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 		})
 	}
 
-	clientIP := c.IP()
-	if fwd := c.Get("X-Forwarded-For"); fwd != "" {
-		clientIP = strings.TrimSpace(strings.Split(fwd, ",")[0])
-	}
+	clientIP := GetClientIP(c)
 
-	// 1. Pemeriksaan Keamanan Brute Force (Pelindung Percobaan Berulang)
+	// 1. Pemeriksaan Keamanan Brute Force (IP+Username, IP, serta lintas-IP per Username)
 	guard := GetBruteForceGuard()
-	guardKey := fmt.Sprintf("%s:%s", clientIP, req.Username)
+	userGuard := GetUsernameBruteForceGuard()
+	userKey := strings.ToLower(req.Username)
+	guardKey := fmt.Sprintf("%s:%s", clientIP, userKey)
 	ipKey := fmt.Sprintf("ip:%s", clientIP)
 
 	if blocked, waitSec := guard.IsBlocked(guardKey); blocked {
@@ -127,12 +133,20 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 			"retry_after_seconds": waitSec,
 		})
 	}
+	if blocked, waitSec := userGuard.IsBlocked(userKey); blocked {
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+			"error":               fmt.Sprintf("Akun ini sementara dikunci karena terlalu banyak percobaan login gagal. Coba lagi dalam %d detik.", waitSec),
+			"code":                "USERNAME_LOCKED",
+			"retry_after_seconds": waitSec,
+		})
+	}
 
 	// 2. Verifikasi Autentikasi User (Token berdurasi 9 Jam)
 	token, err := h.Service.Login(req.Username, req.Password)
 	if err != nil {
 		guard.RecordFailure(guardKey)
 		guard.RecordFailure(ipKey)
+		userGuard.RecordFailure(userKey)
 		return c.Status(401).JSON(fiber.Map{
 			"error": err.Error(),
 		})
@@ -141,6 +155,7 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 	// Reset penghitung kegagalan brute force saat login berhasil
 	guard.RecordSuccess(guardKey)
 	guard.RecordSuccess(ipKey)
+	userGuard.RecordSuccess(userKey)
 
 	// 3. Buat Session ID unik dan catat login ke database log aktivitas
 	var sessionID string
@@ -314,7 +329,11 @@ func (h *AuthHandler) GetUserLogs(c *fiber.Ctx) error {
 	h.syncPresenceWithLogs()
 
 	page, _ := strconv.Atoi(c.Query("page", "1"))
+	if page < 1 {
+		page = 1
+	}
 	limit, _ := strconv.Atoi(c.Query("limit", "50"))
+	limit = ClampPaginationLimit(limit, 50, 200)
 	filter := domain.UserLogFilter{
 		Page:       page,
 		Limit:      limit,
@@ -378,6 +397,16 @@ func (h *AuthHandler) CreateUser(c *fiber.Ctx) error {
 		})
 	}
 
+	// Manajemen User eksklusif untuk Super Admin
+	actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+	if actorRole != "superadmin" {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses Ditolak: Hanya Super Admin yang dapat membuat akun pengguna baru",
+			"code":  "SUPERADMIN_ONLY",
+		})
+	}
+
+	usedDefaultPassword := strings.TrimSpace(req.Password) == ""
 	result, err := h.Service.CreateUser(req)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{
@@ -386,8 +415,9 @@ func (h *AuthHandler) CreateUser(c *fiber.Ctx) error {
 	}
 
 	return c.Status(201).JSON(fiber.Map{
-		"message": "User berhasil ditambahkan",
-		"data":    result,
+		"message":               "User berhasil ditambahkan",
+		"data":                  result,
+		"default_password_used": usedDefaultPassword,
 	})
 }
 
@@ -421,6 +451,21 @@ func (h *AuthHandler) UpdateUser(c *fiber.Ctx) error {
 		})
 	}
 
+	// Manajemen User & Ubah Password eksklusif hanya untuk Super Admin
+	actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+	if actorRole != "superadmin" {
+		if strings.TrimSpace(req.Password) != "" {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "Akses Ditolak: Hanya Super Admin yang dapat mengubah password pengguna",
+				"code":  "PASSWORD_CHANGE_SUPERADMIN_ONLY",
+			})
+		}
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses Ditolak: Hanya Super Admin yang dapat mengubah data pengguna",
+			"code":  "SUPERADMIN_ONLY",
+		})
+	}
+
 	result, err := h.Service.UpdateUser(id, req)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{
@@ -434,8 +479,71 @@ func (h *AuthHandler) UpdateUser(c *fiber.Ctx) error {
 	})
 }
 
+// UpdateUserPassword memungkinkan Super Admin mengubah atau mereset password user (eksklusif Super Admin)
+func (h *AuthHandler) UpdateUserPassword(c *fiber.Ctx) error {
+	id := c.Params("id")
+	actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+	if actorRole != "superadmin" {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses Ditolak: Hanya Super Admin yang dapat mengubah password pengguna",
+			"code":  "PASSWORD_CHANGE_SUPERADMIN_ONLY",
+		})
+	}
+
+	var req UpdatePasswordRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Format request tidak valid",
+		})
+	}
+
+	targetPass := strings.TrimSpace(req.Password)
+	if req.ResetDefault {
+		targetPass = service.DefaultUserPassword
+	}
+	if targetPass == "" {
+		return c.Status(400).JSON(fiber.Map{
+			"error": "Password baru wajib diisi atau pilih reset ke password default",
+		})
+	}
+
+	result, err := h.Service.UpdateUserPassword(id, targetPass)
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{
+			"error": err.Error(),
+		})
+	}
+
+	msg := "Password pengguna berhasil diperbarui"
+	if req.ResetDefault {
+		msg = "Password pengguna berhasil direset ke password default (" + service.DefaultUserPassword + ")"
+	}
+
+	return c.JSON(fiber.Map{
+		"message":          msg,
+		"data":             result,
+		"reset_to_default": req.ResetDefault,
+	})
+}
+
 func (h *AuthHandler) DeleteUser(c *fiber.Ctx) error {
 	id := c.Params("id")
+	actorRole := NormalizeUserRole(fmt.Sprintf("%v", c.Locals("user_role")))
+	actorID := strings.TrimSpace(fmt.Sprintf("%v", c.Locals("user_id")))
+
+	if actorID != "" && actorID != "<nil>" && actorID == strings.TrimSpace(id) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "Tidak dapat menghapus akun yang sedang Anda gunakan sendiri",
+		})
+	}
+
+	if actorRole != "superadmin" {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses Ditolak: Hanya Super Admin yang dapat menghapus akun pengguna",
+			"code":  "SUPERADMIN_ONLY",
+		})
+	}
+
 	if err := h.Service.DeleteUser(id); err != nil {
 		return c.Status(400).JSON(fiber.Map{
 			"error": err.Error(),

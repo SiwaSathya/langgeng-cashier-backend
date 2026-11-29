@@ -563,8 +563,11 @@ func TestProductImagesAndMinIOStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UploadFile failed: %v", err)
 	}
-	if !strings.HasPrefix(uploadedURL, "http://127.0.0.1:9000/stock-opname/") {
+	if (!strings.HasPrefix(uploadedURL, "http://") && !strings.HasPrefix(uploadedURL, "https://")) || !strings.Contains(uploadedURL, "/products/") {
 		t.Errorf("expected MinIO public URL, got %q", uploadedURL)
+	}
+	if strings.Contains(uploadedURL, "test_btn") {
+		t.Errorf("expected client filename to be replaced with random UUID, got %q", uploadedURL)
 	}
 
 	// Verifikasi URL di MinIO bisa diakses HTTP GET 200 OK

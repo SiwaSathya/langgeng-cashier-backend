@@ -124,6 +124,10 @@ func (h *AccountingHandler) GetAllJournals(c *fiber.Ctx) error {
 	if err := c.QueryParser(&filter); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Parameter query tidak valid"})
 	}
+	if filter.Page < 1 {
+		filter.Page = 1
+	}
+	filter.Limit = ClampPaginationLimit(filter.Limit, 20, 500)
 	entries, total, err := h.Service.GetAllJournalEntries(filter)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
@@ -196,6 +200,7 @@ func (h *AccountingHandler) GetAllPiutang(c *fiber.Ctx) error {
 	if err := c.QueryParser(&filter); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Parameter query tidak valid"})
 	}
+	filter.Limit = ClampPaginationLimit(filter.Limit, 20, 500)
 	records, total, err := h.Service.GetAllPiutang(filter)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})

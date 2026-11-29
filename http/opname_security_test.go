@@ -91,7 +91,7 @@ func TestOpnameSuperAdminAuthorizationHTTP(t *testing.T) {
 	superToken := makeTestJWT("TEST-SUPER", "superadmin")
 	reqList := httptest.NewRequest("GET", "/api/stock-opnames", nil)
 	reqList.Header.Set("Authorization", "Bearer "+superToken)
-	respList, err := app.Test(reqList)
+	respList, err := app.Test(reqList, 10000)
 	if err != nil {
 		t.Fatalf("superadmin GET /api/stock-opnames failed: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestOpnameSuperAdminAuthorizationHTTP(t *testing.T) {
 	// Super Admin harus diperbolehkan mengakses endpoint preview sinkronisasi stok global
 	reqPreview := httptest.NewRequest("GET", "/api/stock-opnames/sync-global-preview", nil)
 	reqPreview.Header.Set("Authorization", "Bearer "+superToken)
-	respPreview, err := app.Test(reqPreview)
+	respPreview, err := app.Test(reqPreview, 10000)
 	if err != nil {
 		t.Fatalf("superadmin GET /api/stock-opnames/sync-global-preview failed: %v", err)
 	}

@@ -63,7 +63,11 @@ func (h *PurchaseHandler) Create(c *fiber.Ctx) error {
 // GetAll mengambil data purchase yang dikelompokkan (Group by Nota / Group by Supplier)
 func (h *PurchaseHandler) GetAll(c *fiber.Ctx) error {
 	page, _ := strconv.Atoi(c.Query("page", "1"))
+	if page < 1 {
+		page = 1
+	}
 	limit, _ := strconv.Atoi(c.Query("limit", "10"))
+	limit = ClampPaginationLimit(limit, 10, 200)
 	groupBy := c.Query("group_by", "nota")
 	search := c.Query("search", "")
 	location := c.Query("location", "")

@@ -3,16 +3,28 @@ package http
 import (
 	"backend-cashier/service"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"io"
 	"log"
+	"mime/multipart"
+	nethttp "net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/golang-jwt/jwt/v4"
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 // ============================================================================
@@ -35,6 +47,8 @@ type BruteForceGuard struct {
 
 var globalBruteForceGuard *BruteForceGuard
 var onceBF sync.Once
+var globalUsernameBruteForceGuard *BruteForceGuard
+var onceUserBF sync.Once
 
 // GetBruteForceGuard mengembalikan instance singleton pelindung brute force login
 func GetBruteForceGuard() *BruteForceGuard {
@@ -53,6 +67,24 @@ func GetBruteForceGuard() *BruteForceGuard {
 		}()
 	})
 	return globalBruteForceGuard
+}
+
+// GetUsernameBruteForceGuard melindungi akun target dari distributed brute-force lintas IP (IP rotation/botnet)
+func GetUsernameBruteForceGuard() *BruteForceGuard {
+	onceUserBF.Do(func() {
+		globalUsernameBruteForceGuard = &BruteForceGuard{
+			attempts:     make(map[string]*attemptInfo),
+			maxAttempts:  15,               // Maksimal 15x gagal lintas IP untuk 1 username
+			window:       15 * time.Minute, // Dalam rentang 15 menit
+			lockDuration: 15 * time.Minute, // Kunci akun sementara 15 menit
+		}
+		go func() {
+			for range time.Tick(3 * time.Minute) {
+				globalUsernameBruteForceGuard.cleanup()
+			}
+		}()
+	})
+	return globalUsernameBruteForceGuard
 }
 
 func (g *BruteForceGuard) cleanup() {
@@ -262,14 +294,21 @@ func SecurityHeadersMiddleware() fiber.Handler {
 		c.Set("X-Frame-Options", "DENY")
 		c.Set("Content-Security-Policy", "frame-ancestors 'none';")
 
-		// 3. XSS Filter & Referrer Policy
+		// 3. XSS Filter, Referrer Policy & Production HSTS
 		c.Set("X-XSS-Protection", "1; mode=block")
 		c.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		c.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		c.Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
 		c.Set("X-Permitted-Cross-Domain-Policies", "none")
+		if service.IsProductionEnv() {
+			c.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if strings.HasPrefix(c.Path(), "/api/auth") {
+			c.Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			c.Set("Pragma", "no-cache")
+		}
 
 		// Pastikan client JavaScript diperbolehkan membaca header X-Renewed-Token
-		c.Set("Access-Control-Expose-Headers", "X-Renewed-Token, Content-Disposition")
+		c.Set("Access-Control-Expose-Headers", "X-Renewed-Token, Content-Disposition, X-Upload-Queue-Waited, X-Upload-Queue-Wait-Ms")
 
 		return c.Next()
 	}
@@ -441,3 +480,496 @@ func SanitizePlainText(input string) string {
 func SafeEquals(a, b string) bool {
 	return bytes.Equal([]byte(a), []byte(b))
 }
+
+// ============================================================================
+// 7. GLOBAL API JWT AUTHENTICATION MIDDLEWARE
+// ============================================================================
+
+// RequireAPIAuthMiddleware mewajibkan token JWT yang valid (signature HMAC + tidak revoked)
+// pada seluruh rute /api/* kecuali endpoint autentikasi publik dan preflight OPTIONS.
+func RequireAPIAuthMiddleware(authSvc *service.AuthService) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		if c.Method() == fiber.MethodOptions {
+			return c.Next()
+		}
+
+		path := strings.TrimRight(strings.ToLower(strings.TrimSpace(c.Path())), "/")
+		// Daftar endpoint publik yang memang boleh diakses tanpa JWT aktif
+		if (c.Method() == fiber.MethodPost && (path == "/api/auth/login" || path == "/api/auth/logout" || path == "/api/presence/leave")) {
+			return c.Next()
+		}
+
+		authHeader := c.Get("Authorization")
+		if authHeader == "" {
+			authHeader = c.Query("token")
+		}
+		if strings.TrimSpace(authHeader) == "" {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"error": "Otentikasi diperlukan: Silakan login terlebih dahulu",
+				"code":  "AUTH_REQUIRED",
+			})
+		}
+
+		tokenStr := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		if tokenStr == "" {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"error": "Otentikasi diperlukan: Token kosong",
+				"code":  "AUTH_REQUIRED",
+			})
+		}
+
+		if authSvc != nil && authSvc.IsTokenRevoked(tokenStr) {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"error": "Sesi telah dibatalkan / logout. Silakan login kembali",
+				"code":  "TOKEN_REVOKED",
+			})
+		}
+
+		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (interface{}, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, fmt.Errorf("algoritma JWT tidak valid")
+			}
+			return service.GetJWTSecret(), nil
+		})
+		if err != nil || token == nil || !token.Valid {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"error": "Token otentikasi tidak valid atau telah kedaluwarsa",
+				"code":  "TOKEN_EXPIRED_OR_INVALID",
+			})
+		}
+
+		claims, ok := token.Claims.(jwt.MapClaims)
+		if !ok {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"error": "Format klaim token tidak valid",
+				"code":  "INVALID_CLAIMS",
+			})
+		}
+
+		userRole := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", claims["role"])))
+		normalizedUserRole := strings.ReplaceAll(strings.ReplaceAll(userRole, "-", ""), "_", "")
+
+		c.Locals("claims", claims)
+		c.Locals("user_id", fmt.Sprintf("%v", claims["user_id"]))
+		c.Locals("user_name", fmt.Sprintf("%v", claims["name"]))
+		c.Locals("user_role", normalizedUserRole)
+		c.Locals("user_location", fmt.Sprintf("%v", claims["location"]))
+
+		return c.Next()
+	}
+}
+
+// ============================================================================
+// 8. SANITASI UPLOAD GAMBAR (DECODE + ANTI-BOMB + RE-ENCODE ANTI-POLYGLOT/EXIF)
+// ============================================================================
+
+const (
+	MaxUploadedImageBytes  int64 = 2 * 1024 * 1024 // 2 MB batas input mentah dari client
+	MaxSanitizedImageBytes int64 = 500 * 1024      // 500 KB batas maksimal hasil simpan di MinIO
+	MaxImageDimension      int   = 4096            // Maksimal 4096px per sisi input (anti decompression bomb)
+	MaxImagePixels         int64 = 4096 * 4096     // Maksimal ~16.7 MP (~64MB RGBA uncompressed)
+)
+
+var allowedImageExtensions = map[string]bool{
+	".jpg":  true,
+	".jpeg": true,
+	".png":  true,
+	".webp": true,
+}
+
+var allowedImageMIMEs = map[string]bool{
+	"image/jpeg": true,
+	"image/png":  true,
+	"image/webp": true,
+}
+
+// SanitizedImage menyimpan hasil gambar bersih pasca decode & re-encode di server Go
+type SanitizedImage struct {
+	Data        []byte
+	Size        int64
+	ContentType string
+	Extension   string
+}
+
+type nopSeekCloser struct {
+	*bytes.Reader
+}
+
+func (n nopSeekCloser) Close() error { return nil }
+
+// SanitizeUploadedImage memvalidasi ekstensi, batas ukuran, magic bytes, dimensi (anti image bomb),
+// lalu men-decode penuh menjadi pixel mentah dan me-re-encode ulang ke PNG/JPEG bersih.
+// Proses ini menghancurkan 100% metadata EXIF/GPS, komentar, trailer/ekor file, dan payload polyglot.
+func SanitizeUploadedImage(fileHeader *multipart.FileHeader) (*SanitizedImage, error) {
+	if fileHeader == nil {
+		return nil, errors.New("file foto tidak ditemukan")
+	}
+	if fileHeader.Size <= 0 {
+		return nil, errors.New("file foto kosong")
+	}
+	if fileHeader.Size > MaxUploadedImageBytes {
+		return nil, errors.New("ukuran file foto melebihi batas maksimal 2MB")
+	}
+
+	ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+	if !allowedImageExtensions[ext] {
+		return nil, errors.New("format file tidak diizinkan: hanya menerima JPG, JPEG, PNG, atau WEBP")
+	}
+
+	src, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("gagal membaca file foto: %w", err)
+	}
+	defer src.Close()
+
+	// Baca dengan LimitReader agar header Size palsu tidak menyebabkan OOM
+	rawBytes, err := io.ReadAll(io.LimitReader(src, MaxUploadedImageBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("gagal membaca isi file foto: %w", err)
+	}
+	if len(rawBytes) == 0 {
+		return nil, errors.New("file foto kosong")
+	}
+	if int64(len(rawBytes)) > MaxUploadedImageBytes {
+		return nil, errors.New("ukuran file foto melebihi batas maksimal 2MB")
+	}
+
+	// 1. Verifikasi magic bytes header
+	detectedType := nethttp.DetectContentType(rawBytes)
+	if !allowedImageMIMEs[detectedType] {
+		return nil, fmt.Errorf("konten file tidak valid (%s): hanya file gambar asli JPG/PNG/WEBP yang diperbolehkan", detectedType)
+	}
+
+	// 2. Decode metadata dimensi terlebih dahulu untuk mencegah image decompression bomb
+	cfg, cfgFormat, err := image.DecodeConfig(bytes.NewReader(rawBytes))
+	if err != nil {
+		return nil, errors.New("struktur file gambar rusak atau tidak valid")
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errors.New("dimensi gambar tidak valid")
+	}
+	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || int64(cfg.Width)*int64(cfg.Height) > MaxImagePixels {
+		return nil, fmt.Errorf("resolusi gambar terlalu besar (%dx%d px): maksimal %dx%d px", cfg.Width, cfg.Height, MaxImageDimension, MaxImageDimension)
+	}
+	if cfgFormat != "jpeg" && cfgFormat != "png" && cfgFormat != "webp" {
+		return nil, fmt.Errorf("format gambar terdeteksi (%s) tidak diizinkan", cfgFormat)
+	}
+
+	// 3. Decode penuh menjadi piksel mentah (memastikan seluruh payload benar-benar gambar valid)
+	img, format, err := image.Decode(bytes.NewReader(rawBytes))
+	if err != nil {
+		return nil, errors.New("gagal memproses gambar: file rusak atau mengandung struktur tidak sah")
+	}
+
+	// 4. Re-encode ulang dari piksel mentah & kompresi adaptif hingga <= 500 KB
+	// Menghancurkan 100% EXIF/GPS, komentar, trailer file, dan payload polyglot sekaligus menghemat storage MinIO
+	var out bytes.Buffer
+	outContentType := "image/jpeg"
+	outExt := ".jpg"
+
+	if format == "png" {
+		if encErr := png.Encode(&out, img); encErr != nil {
+			return nil, fmt.Errorf("gagal menyusun ulang gambar PNG: %w", encErr)
+		}
+		if int64(out.Len()) <= MaxSanitizedImageBytes {
+			outContentType = "image/png"
+			outExt = ".png"
+		} else {
+			out.Reset()
+		}
+	}
+
+	if out.Len() == 0 {
+		encoded, encErr := compressImageToMaxJPEG(img, MaxSanitizedImageBytes)
+		if encErr != nil {
+			return nil, encErr
+		}
+		out.Write(encoded)
+		outContentType = "image/jpeg"
+		outExt = ".jpg"
+	}
+
+	if out.Len() == 0 {
+		return nil, errors.New("hasil sanitasi gambar kosong")
+	}
+	if int64(out.Len()) > MaxSanitizedImageBytes {
+		return nil, errors.New("ukuran gambar masih melebihi batas 500KB setelah kompresi")
+	}
+
+	cleanBytes := out.Bytes()
+	return &SanitizedImage{
+		Data:        cleanBytes,
+		Size:        int64(len(cleanBytes)),
+		ContentType: outContentType,
+		Extension:   outExt,
+	}, nil
+}
+
+// ValidateUploadedImage tetap dipertahankan sebagai wrapper kompatibilitas yang mengembalikan stream hasil sanitasi bersih.
+func ValidateUploadedImage(fileHeader *multipart.FileHeader) (multipart.File, string, error) {
+	sanitized, err := SanitizeUploadedImage(fileHeader)
+	if err != nil {
+		return nil, "", err
+	}
+	return nopSeekCloser{bytes.NewReader(sanitized.Data)}, sanitized.ContentType, nil
+}
+
+func resizeImageMaxDim(src image.Image, maxDim int) image.Image {
+	bounds := src.Bounds()
+	w := bounds.Dx()
+	h := bounds.Dy()
+	if w <= maxDim && h <= maxDim {
+		return src
+	}
+	var newW, newH int
+	if w >= h {
+		newW = maxDim
+		newH = int(float64(h) * float64(maxDim) / float64(w))
+	} else {
+		newH = maxDim
+		newW = int(float64(w) * float64(maxDim) / float64(h))
+	}
+	if newW < 1 {
+		newW = 1
+	}
+	if newH < 1 {
+		newH = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, bounds, xdraw.Over, nil)
+	return dst
+}
+
+// compressImageToMaxJPEG mengompresi gambar ke JPEG bersih secara bertahap (kualitas lalu dimensi) hingga <= maxBytes
+func compressImageToMaxJPEG(src image.Image, maxBytes int64) ([]byte, error) {
+	dimSteps := []int{1600, 1280, 1024, 800, 640}
+	qualities := []int{82, 72, 60, 48, 36}
+
+	var buf bytes.Buffer
+	for _, maxDim := range dimSteps {
+		candidate := resizeImageMaxDim(src, maxDim)
+		for _, q := range qualities {
+			buf.Reset()
+			if err := jpeg.Encode(&buf, candidate, &jpeg.Options{Quality: q}); err != nil {
+				return nil, fmt.Errorf("gagal mengompresi gambar JPEG: %w", err)
+			}
+			if int64(buf.Len()) <= maxBytes {
+				res := make([]byte, buf.Len())
+				copy(res, buf.Bytes())
+				return res, nil
+			}
+		}
+	}
+	return nil, errors.New("gambar terlalu kompleks untuk dikompresi di bawah 500KB")
+}
+
+// ============================================================================
+// 9. SEMAPHORE ANTI CPU-SPIKE UNTUK UPLOAD & SANITASI GAMBAR (MAKS 2 PARALEL)
+// ============================================================================
+
+const (
+	MaxConcurrentImageUploads = 2
+	ImageUploadQueueTimeout   = 45 * time.Second
+)
+
+var ErrUploadQueueTimeout = errors.New("server sedang sibuk memproses foto lain, waktu tunggu antrean habis. Silakan coba lagi beberapa saat")
+
+// ImageUploadQueueStatus melaporkan status antrean pemrosesan gambar secara ringan (lock-free atomic)
+type ImageUploadQueueStatus struct {
+	Active        int64 `json:"active"`
+	Waiting       int64 `json:"waiting"`
+	MaxConcurrent int   `json:"max_concurrent"`
+	Busy          bool  `json:"busy"`
+}
+
+// ImageUploadSlot merepresentasikan 1 slot aktif dari semaphore upload gambar
+type ImageUploadSlot struct {
+	Waited       bool
+	WaitDuration time.Duration
+	once         sync.Once
+	releaseFn    func()
+}
+
+// Release melepas slot semaphore secara idempotent (aman dipanggil lewat defer)
+func (s *ImageUploadSlot) Release() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() {
+		if s.releaseFn != nil {
+			s.releaseFn()
+		}
+	})
+}
+
+// ImageUploadLimiter membatasi jumlah pemrosesan gambar paralel agar server 1 vCPU tidak mengalami CPU spike.
+// Upload tambahan akan masuk antrean (menunggu dengan rapi) hingga slot tersedia.
+type ImageUploadLimiter struct {
+	sem           chan struct{}
+	maxConcurrent int
+	queueTimeout  time.Duration
+	active        int64
+	waiting       int64
+}
+
+func NewImageUploadLimiter(maxConcurrent int, queueTimeout time.Duration) *ImageUploadLimiter {
+	if maxConcurrent < 1 {
+		maxConcurrent = MaxConcurrentImageUploads
+	}
+	if queueTimeout <= 0 {
+		queueTimeout = ImageUploadQueueTimeout
+	}
+	return &ImageUploadLimiter{
+		sem:           make(chan struct{}, maxConcurrent),
+		maxConcurrent: maxConcurrent,
+		queueTimeout:  queueTimeout,
+	}
+}
+
+var DefaultImageUploadLimiter = NewImageUploadLimiter(MaxConcurrentImageUploads, ImageUploadQueueTimeout)
+
+// Acquire mengambil slot eksekusi upload gambar. Jika 2 slot penuh, caller akan menunggu hingga giliran tersedia.
+func (l *ImageUploadLimiter) Acquire(ctx context.Context) (*ImageUploadSlot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	makeSlot := func(waited bool, waitDur time.Duration) *ImageUploadSlot {
+		atomic.AddInt64(&l.active, 1)
+		return &ImageUploadSlot{
+			Waited:       waited,
+			WaitDuration: waitDur,
+			releaseFn: func() {
+				atomic.AddInt64(&l.active, -1)
+				<-l.sem
+			},
+		}
+	}
+
+	// Fast-path: langsung ambil slot jika masih tersedia
+	select {
+	case l.sem <- struct{}{}:
+		return makeSlot(false, 0), nil
+	default:
+	}
+
+	// Slow-path: slot sedang penuh -> masuk antrean dengan batas timeout & dukungan pembatalan context
+	startWait := time.Now()
+	atomic.AddInt64(&l.waiting, 1)
+	defer atomic.AddInt64(&l.waiting, -1)
+
+	timer := time.NewTimer(l.queueTimeout)
+	defer timer.Stop()
+
+	select {
+	case l.sem <- struct{}{}:
+		return makeSlot(true, time.Since(startWait)), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrUploadQueueTimeout
+	}
+}
+
+// Status mengembalikan snapshot kondisi antrean upload saat ini (tanpa query DB & tanpa lock)
+func (l *ImageUploadLimiter) Status() ImageUploadQueueStatus {
+	active := atomic.LoadInt64(&l.active)
+	waiting := atomic.LoadInt64(&l.waiting)
+	return ImageUploadQueueStatus{
+		Active:        active,
+		Waiting:       waiting,
+		MaxConcurrent: l.maxConcurrent,
+		Busy:          active >= int64(l.maxConcurrent) || waiting > 0,
+	}
+}
+
+func AcquireImageUploadSlot(ctx context.Context) (*ImageUploadSlot, error) {
+	return DefaultImageUploadLimiter.Acquire(ctx)
+}
+
+func GetImageUploadQueueStatus() ImageUploadQueueStatus {
+	return DefaultImageUploadLimiter.Status()
+}
+
+// UploadQueueStatusHandler menangani GET /api/uploads/status agar frontend dapat memberi info antrean real-time
+func UploadQueueStatusHandler(c *fiber.Ctx) error {
+	c.Set("Cache-Control", "no-store")
+	return c.JSON(GetImageUploadQueueStatus())
+}
+
+// HandleUploadQueueError memetakan error antrean upload menjadi respons HTTP yang ramah pengguna
+func HandleUploadQueueError(c *fiber.Ctx, err error) error {
+	if errors.Is(err, ErrUploadQueueTimeout) {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": err.Error(),
+			"code":  "UPLOAD_QUEUE_TIMEOUT",
+		})
+	}
+	return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{
+		"error": "Proses unggah foto dibatalkan sebelum giliran selesai",
+		"code":  "UPLOAD_CANCELED",
+	})
+}
+
+func SetUploadQueueHeaders(c *fiber.Ctx, slot *ImageUploadSlot) {
+	if slot == nil {
+		return
+	}
+	if slot.Waited {
+		c.Set("X-Upload-Queue-Waited", "true")
+		c.Set("X-Upload-Queue-Wait-Ms", fmt.Sprintf("%d", slot.WaitDuration.Milliseconds()))
+	} else {
+		c.Set("X-Upload-Queue-Waited", "false")
+		c.Set("X-Upload-Queue-Wait-Ms", "0")
+	}
+}
+
+// ============================================================================
+// 10. HELPER KEAMANAN UMUM (ROLE, LOKASI, CLIENT IP, CLAMP PAGINATION)
+// ============================================================================
+
+// NormalizeUserRole menormalkan nama role (lowercase, tanpa '-' dan '_')
+func NormalizeUserRole(role string) string {
+	r := strings.ToLower(strings.TrimSpace(role))
+	return strings.ReplaceAll(strings.ReplaceAll(r, "-", ""), "_", "")
+}
+
+// NormalizeStoreLocation menormalkan nama lokasi outlet ("Pusat" / "" -> "Toko Utama")
+func NormalizeStoreLocation(loc string) string {
+	trimmed := strings.TrimSpace(loc)
+	if trimmed == "" || strings.EqualFold(trimmed, "Pusat") {
+		return "Toko Utama"
+	}
+	return trimmed
+}
+
+// GetClientIP membaca IP client secara konsisten dari Fiber (sudah menghormati ProxyHeader)
+func GetClientIP(c *fiber.Ctx) string {
+	if c == nil {
+		return ""
+	}
+	ip := strings.TrimSpace(c.IP())
+	if strings.Contains(ip, ",") {
+		parts := strings.Split(ip, ",")
+		// Ambil elemen terakhir yang valid di belakang reverse proxy agar sulit di-spoof client
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand != "" {
+				return cand
+			}
+		}
+	}
+	return ip
+}
+
+// ClampPaginationLimit membatasi parameter ?limit= agar mencegah Query DoS / OOM di server 1 vCPU
+func ClampPaginationLimit(limit, defaultVal, maxVal int) int {
+	if limit <= 0 {
+		limit = defaultVal
+	}
+	if maxVal > 0 && limit > maxVal {
+		return maxVal
+	}
+	return limit
+}
+

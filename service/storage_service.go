@@ -95,19 +95,32 @@ func NewStorageService() StorageService {
 }
 
 func (s *MinIOStorageService) UploadFile(ctx context.Context, folder string, filename string, reader io.Reader, size int64, contentType string) (string, error) {
-	if folder == "" {
-		folder = "opname"
+	// Sanitasi folder (cegah path traversal & karakter tidak sah)
+	cleanFolder := strings.ToLower(strings.TrimSpace(folder))
+	cleanFolder = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return -1
+	}, cleanFolder)
+	if cleanFolder == "" {
+		cleanFolder = "opname"
 	}
-	ext := filepath.Ext(filename)
-	cleanBase := strings.TrimSuffix(filepath.Base(filename), ext)
-	cleanBase = strings.ReplaceAll(cleanBase, " ", "_")
-	if len(cleanBase) > 30 {
-		cleanBase = cleanBase[:30]
+
+	// Whitelist ekstensi gambar aman & gunakan nama file murni random UUID (abaikan nama file asli dari client)
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp":
+	default:
+		if contentType == "image/png" {
+			ext = ".png"
+		} else {
+			ext = ".jpg"
+		}
 	}
 
 	now := time.Now()
-	uniqueID := uuid.New().String()[:8]
-	objectName := fmt.Sprintf("%s/%04d/%02d/%s_%s%s", folder, now.Year(), int(now.Month()), cleanBase, uniqueID, ext)
+	objectName := fmt.Sprintf("%s/%04d/%02d/%s%s", cleanFolder, now.Year(), int(now.Month()), uuid.New().String(), ext)
 
 	// Jika MinIO aktif dan berhasil terkoneksi
 	if !s.useLocalFallback && s.client != nil {
@@ -115,7 +128,8 @@ func (s *MinIOStorageService) UploadFile(ctx context.Context, folder string, fil
 			contentType = "application/octet-stream"
 		}
 		_, err := s.client.PutObject(ctx, s.bucket, objectName, reader, size, minio.PutObjectOptions{
-			ContentType: contentType,
+			ContentType:  contentType,
+			CacheControl: "public, max-age=31536000, immutable",
 		})
 		if err == nil {
 			if s.publicURL != "" {

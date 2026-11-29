@@ -56,6 +56,90 @@ func hasAllOfficialLocations(locSet map[string]bool) bool {
 	return true
 }
 
+// resolveItemCountedTime mengembalikan timestamp murni saat fisik barang dihitung.
+// Prioritas: CountedAt (tidak tergeser oleh edit foto/catatan) -> UpdatedAt -> CreatedAt.
+func resolveItemCountedTime(item domain.StockOpnameItem) time.Time {
+	if item.CountedAt != nil && !item.CountedAt.IsZero() {
+		return *item.CountedAt
+	}
+	if !item.UpdatedAt.IsZero() {
+		return item.UpdatedAt
+	}
+	return item.CreatedAt
+}
+
+// computePostCountMovements menghitung total mutasi bersih (qty_in - qty_out) dari tabel stock_movements
+// untuk setiap produk pada lokasi terkait yang terjadi SETELAH waktu hitung fisik masing-masing item.
+// Mencakup seluruh mutasi nyata: SALE, SALE_ROLLBACK, PURCHASE, PURCHASE_RELEASE, PURCHASE_CANCEL,
+// RETUR_CUSTOMER, RETUR_CANCEL, RETUR_EXCHANGE_OUT, RETUR_EXCHANGE_CANCEL, RETUR_DISTRIBUTOR,
+// RETUR_DISTRIBUTOR_IN, MANUAL_EDIT, dll. (mengecualikan OPNAME_ADJUST).
+func computePostCountMovements(dbConn *gorm.DB, loc string, items []domain.StockOpnameItem) map[uint]float64 {
+	deltaByProd := make(map[uint]float64, len(items))
+	if len(items) == 0 {
+		return deltaByProd
+	}
+
+	loc = NormalizeStockLocation(loc)
+	productIDSet := make(map[uint]bool, len(items))
+	var minCountedTime time.Time
+
+	for _, item := range items {
+		productIDSet[item.ProductID] = true
+		ct := resolveItemCountedTime(item)
+		if !ct.IsZero() && (minCountedTime.IsZero() || ct.Before(minCountedTime)) {
+			minCountedTime = ct
+		}
+	}
+
+	if minCountedTime.IsZero() {
+		return deltaByProd
+	}
+
+	type movementRow struct {
+		ProductID uint
+		QtyIn     float64
+		QtyOut    float64
+		CreatedAt time.Time
+	}
+
+	var rows []movementRow
+	mvQuery := dbConn.Model(&domain.StockMovement{}).
+		Select("product_id, qty_in, qty_out, created_at").
+		Where("created_at > ?", minCountedTime).
+		Where("movement_type <> ?", "OPNAME_ADJUST")
+
+	if strings.EqualFold(loc, "Toko Utama") {
+		mvQuery = mvQuery.Where("location = ? OR location = ? OR LOWER(location) = 'pusat' OR location = '' OR location IS NULL", loc, strings.TrimPrefix(loc, "Toko "))
+	} else {
+		mvQuery = mvQuery.Where("location = ? OR location = ?", loc, strings.TrimPrefix(loc, "Toko "))
+	}
+
+	_ = mvQuery.Find(&rows).Error
+
+	movementsByProd := make(map[uint][]movementRow)
+	for _, r := range rows {
+		if productIDSet[r.ProductID] {
+			movementsByProd[r.ProductID] = append(movementsByProd[r.ProductID], r)
+		}
+	}
+
+	for _, item := range items {
+		countedTime := resolveItemCountedTime(item)
+		if countedTime.IsZero() {
+			continue
+		}
+		var netDelta float64
+		for _, mv := range movementsByProd[item.ProductID] {
+			if mv.CreatedAt.After(countedTime) {
+				netDelta += mv.QtyIn - mv.QtyOut
+			}
+		}
+		deltaByProd[item.ProductID] = netDelta
+	}
+
+	return deltaByProd
+}
+
 type OpnameService struct {
 	DB      *gorm.DB
 	Storage StorageService
@@ -145,13 +229,14 @@ func (s *OpnameService) CreateSession(location string, categoryID *uint, userID 
 	}()
 
 	opname := domain.StockOpname{
-		OpnameNo:   opnameNo,
-		Location:   location,
-		Status:     "Draft",
-		CategoryID: categoryID,
-		Notes:      notes,
-		UserID:     userID,
-		TotalItems: len(products),
+		OpnameNo:     opnameNo,
+		Location:     location,
+		Status:       "Draft",
+		CategoryID:   categoryID,
+		Notes:        notes,
+		UserID:       userID,
+		TotalItems:   len(products),
+		TotalCounted: 0,
 	}
 
 	if err := tx.Create(&opname).Error; err != nil {
@@ -163,8 +248,8 @@ func (s *OpnameService) CreateSession(location string, categoryID *uint, userID 
 	var existingStocks []domain.ProductStock
 	tx.Where("location = ?", location).Find(&existingStocks)
 	stockMap := make(map[uint]float64, len(existingStocks))
-	for _, s := range existingStocks {
-		stockMap[s.ProductID] = s.Saldo
+	for _, st := range existingStocks {
+		stockMap[st.ProductID] = st.Saldo
 	}
 
 	// Inisialisasi batch record ProductStock = 0 untuk produk yang belum memiliki baris lokasi
@@ -213,6 +298,8 @@ func (s *OpnameService) CreateSession(location string, categoryID *uint, userID 
 			Reason:           "Cocok",
 			Notes:            "",
 			PhotoURL:         "",
+			IsCounted:        false,
+			CountedAt:        nil,
 		}
 		items = append(items, item)
 	}
@@ -229,6 +316,7 @@ func (s *OpnameService) CreateSession(location string, categoryID *uint, userID 
 	opname.TotalSurplus = totalSurplus
 	opname.TotalDiffQty = totalDiffQty
 	opname.TotalDiffValue = totalDiffValue
+	opname.TotalCounted = 0
 	_ = tx.Save(&opname).Error
 
 	if err := tx.Commit().Error; err != nil {
@@ -247,7 +335,138 @@ func (s *OpnameService) CreateSession(location string, categoryID *uint, userID 
 	return &opname, nil
 }
 
-// UpdateCountItem memperbarui kuantitas fisik, alasan selisih, dan foto bukti untuk satu barang
+// SyncMissingProducts menarik produk baru di Master Produk yang belum masuk ke sesi Draft lintas hari
+func (s *OpnameService) SyncMissingProducts(opnameID uint) (*domain.SyncSessionProductsResult, error) {
+	var opname domain.StockOpname
+	if err := s.DB.First(&opname, opnameID).Error; err != nil {
+		return nil, errors.New("sesi opname tidak ditemukan")
+	}
+
+	if opname.Status != "Draft" {
+		return nil, fmt.Errorf("sinkronisasi produk baru hanya dapat dilakukan pada sesi berstatus Draft (status saat ini: %s)", opname.Status)
+	}
+
+	loc := NormalizeStockLocation(opname.Location)
+
+	var products []domain.Product
+	prodQuery := s.DB.Model(&domain.Product{})
+	if opname.CategoryID != nil && *opname.CategoryID > 0 {
+		prodQuery = prodQuery.Where("category_id = ?", *opname.CategoryID)
+	}
+	if err := prodQuery.Order("nama asc, id asc").Find(&products).Error; err != nil {
+		return nil, fmt.Errorf("gagal mengambil master produk: %w", err)
+	}
+
+	var existingProductIDs []uint
+	if err := s.DB.Model(&domain.StockOpnameItem{}).
+		Where("stock_opname_id = ?", opnameID).
+		Pluck("product_id", &existingProductIDs).Error; err != nil {
+		return nil, fmt.Errorf("gagal memeriksa item sesi opname: %w", err)
+	}
+
+	existingSet := make(map[uint]bool, len(existingProductIDs))
+	for _, pid := range existingProductIDs {
+		existingSet[pid] = true
+	}
+
+	missingProds := make([]domain.Product, 0)
+	for _, p := range products {
+		if !existingSet[p.ID] {
+			missingProds = append(missingProds, p)
+		}
+	}
+
+	if len(missingProds) == 0 {
+		var totalItems int64
+		var totalCounted int64
+		s.DB.Model(&domain.StockOpnameItem{}).Where("stock_opname_id = ?", opnameID).Count(&totalItems)
+		s.DB.Model(&domain.StockOpnameItem{}).Where("stock_opname_id = ? AND is_counted = ?", opnameID, true).Count(&totalCounted)
+		return &domain.SyncSessionProductsResult{
+			AddedCount:   0,
+			TotalItems:   int(totalItems),
+			TotalCounted: int(totalCounted),
+		}, nil
+	}
+
+	tx := s.DB.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	var existingStocks []domain.ProductStock
+	tx.Where("location = ?", loc).Find(&existingStocks)
+	stockMap := make(map[uint]float64, len(existingStocks))
+	for _, st := range existingStocks {
+		stockMap[st.ProductID] = st.Saldo
+	}
+
+	newStocks := make([]domain.ProductStock, 0)
+	newItems := make([]domain.StockOpnameItem, 0, len(missingProds))
+	for _, prod := range missingProds {
+		if _, exists := stockMap[prod.ID]; !exists {
+			newStocks = append(newStocks, domain.ProductStock{
+				ProductID: prod.ID,
+				Location:  loc,
+				Saldo:     0,
+			})
+			stockMap[prod.ID] = 0
+		}
+		sysQty := stockMap[prod.ID]
+		newItems = append(newItems, domain.StockOpnameItem{
+			StockOpnameID:    opname.ID,
+			ProductID:        prod.ID,
+			SystemQty:        sysQty,
+			PhysicalQty:      sysQty,
+			DiscrepancyQty:   0,
+			HBeli:            prod.HBeli,
+			DiscrepancyValue: 0,
+			Reason:           "Cocok",
+			IsCounted:        false,
+			CountedAt:        nil,
+		})
+	}
+
+	if len(newStocks) > 0 {
+		if err := tx.CreateInBatches(&newStocks, 500).Error; err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("gagal menginisialisasi stok lokasi produk baru: %w", err)
+		}
+	}
+
+	if err := tx.CreateInBatches(&newItems, 500).Error; err != nil {
+		tx.Rollback()
+		return nil, fmt.Errorf("gagal menambahkan produk baru ke sesi opname: %w", err)
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		return nil, fmt.Errorf("gagal commit sinkronisasi produk baru: %w", err)
+	}
+
+	s.RecalculateSessionSummary(opnameID)
+
+	var updatedOpname domain.StockOpname
+	_ = s.DB.Select("id, total_items, total_counted").First(&updatedOpname, opnameID).Error
+
+	if s.SSE != nil {
+		s.SSE.Broadcast(fmt.Sprintf("opname:%d", opnameID), "session_synced", map[string]interface{}{
+			"stock_opname_id": opnameID,
+			"added_count":     len(newItems),
+			"total_items":     updatedOpname.TotalItems,
+			"total_counted":   updatedOpname.TotalCounted,
+		})
+	}
+
+	return &domain.SyncSessionProductsResult{
+		AddedCount:   len(newItems),
+		TotalItems:   updatedOpname.TotalItems,
+		TotalCounted: updatedOpname.TotalCounted,
+	}, nil
+}
+
+// UpdateCountItem memperbarui kuantitas fisik, alasan selisih, dan foto bukti untuk satu barang.
+// Mendukung MetadataOnly=true agar edit foto/catatan belakangan tidak menggeser CountedAt.
 func (s *OpnameService) UpdateCountItem(opnameID uint, productID uint, req domain.UpdateOpnameItemRequest) (*domain.StockOpnameItem, error) {
 	var opname domain.StockOpname
 	if err := s.DB.First(&opname, opnameID).Error; err != nil {
@@ -263,29 +482,77 @@ func (s *OpnameService) UpdateCountItem(opnameID uint, productID uint, req domai
 		return nil, errors.New("barang tidak ditemukan dalam sesi opname ini")
 	}
 
-	item.PhysicalQty = req.PhysicalQty
-	item.DiscrepancyQty = item.PhysicalQty - item.SystemQty
-	item.DiscrepancyValue = item.DiscrepancyQty * item.HBeli
-
-	if req.Reason != "" {
-		item.Reason = req.Reason
-	} else {
-		if item.DiscrepancyQty == 0 {
-			item.Reason = "Cocok"
-		} else if item.DiscrepancyQty < 0 {
-			item.Reason = "Selisih Kurang"
-		} else {
-			item.Reason = "Selisih Lebih"
+	if req.MarkCounted != nil && !*req.MarkCounted {
+		// Reset status menjadi Belum Dihitung
+		item.IsCounted = false
+		item.CountedAt = nil
+		item.CountedBy = ""
+		item.PhysicalQty = item.SystemQty
+		item.DiscrepancyQty = 0
+		item.DiscrepancyValue = 0
+		item.Reason = "Cocok"
+		if req.Notes != "" {
+			item.Notes = req.Notes
 		}
-	}
+	} else if req.MetadataOnly && item.IsCounted && item.CountedAt != nil {
+		// Edit foto/catatan/alasan belakangan pada item yang sudah dihitung:
+		// JANGAN ubah PhysicalQty maupun CountedAt agar delta mutasi tetap akurat!
+		if req.Reason != "" {
+			item.Reason = req.Reason
+		}
+		item.Notes = req.Notes
+		if req.PhotoURL != "" {
+			item.PhotoURL = req.PhotoURL
+		}
+	} else {
+		// Input atau konfirmasi hasil hitung fisik
+		if req.PhysicalQty < 0 {
+			return nil, errors.New("kuantitas fisik tidak boleh bernilai negatif")
+		}
+		now := time.Now()
+		item.PhysicalQty = req.PhysicalQty
+		item.DiscrepancyQty = item.PhysicalQty - item.SystemQty
+		item.DiscrepancyValue = item.DiscrepancyQty * item.HBeli
+		item.IsCounted = true
+		item.CountedAt = &now
+		if req.CountedBy != "" {
+			item.CountedBy = req.CountedBy
+		}
 
-	item.Notes = req.Notes
-	if req.PhotoURL != "" {
-		item.PhotoURL = req.PhotoURL
+		if req.Reason != "" {
+			item.Reason = req.Reason
+		} else {
+			if item.DiscrepancyQty == 0 {
+				item.Reason = "Cocok"
+			} else if item.DiscrepancyQty < 0 {
+				item.Reason = "Selisih Kurang"
+			} else {
+				item.Reason = "Selisih Lebih"
+			}
+		}
+
+		item.Notes = req.Notes
+		if req.PhotoURL != "" {
+			item.PhotoURL = req.PhotoURL
+		}
 	}
 
 	if err := s.DB.Save(&item).Error; err != nil {
 		return nil, fmt.Errorf("gagal menyimpan hasil hitung item: %w", err)
+	}
+
+	// Hitung post-count delta live agar response item & SSE akurat (0 jika baru saja dihitung fisik, tetap aktual jika MetadataOnly)
+	if item.IsCounted && item.CountedAt != nil {
+		deltaMap := computePostCountMovements(s.DB, opname.Location, []domain.StockOpnameItem{item})
+		item.PostCountDelta = deltaMap[item.ProductID]
+		est := item.PhysicalQty + item.PostCountDelta
+		if est < 0 {
+			est = 0
+		}
+		item.EstimatedFinalQty = est
+	} else {
+		item.PostCountDelta = 0
+		item.EstimatedFinalQty = item.PhysicalQty
 	}
 
 	// Recalculate summary pada sesi opname
@@ -293,22 +560,27 @@ func (s *OpnameService) UpdateCountItem(opnameID uint, productID uint, req domai
 
 	if s.SSE != nil {
 		s.SSE.Broadcast(fmt.Sprintf("opname:%d", opnameID), "item_updated", map[string]interface{}{
-			"stock_opname_id":   opnameID,
-			"product_id":        item.ProductID,
-			"system_qty":        item.SystemQty,
-			"physical_qty":      item.PhysicalQty,
-			"discrepancy_qty":   item.DiscrepancyQty,
-			"discrepancy_value": item.DiscrepancyValue,
-			"reason":            item.Reason,
-			"notes":             item.Notes,
-			"photo_url":         item.PhotoURL,
+			"stock_opname_id":     opnameID,
+			"product_id":          item.ProductID,
+			"system_qty":          item.SystemQty,
+			"physical_qty":        item.PhysicalQty,
+			"discrepancy_qty":     item.DiscrepancyQty,
+			"discrepancy_value":   item.DiscrepancyValue,
+			"reason":              item.Reason,
+			"notes":               item.Notes,
+			"photo_url":           item.PhotoURL,
+			"is_counted":          item.IsCounted,
+			"counted_at":          item.CountedAt,
+			"counted_by":          item.CountedBy,
+			"post_count_delta":    item.PostCountDelta,
+			"estimated_final_qty": item.EstimatedFinalQty,
 		})
 	}
 
 	return &item, nil
 }
 
-// RecalculateSessionSummary menghitung ulang total kecocokan dan deviasi pada sesi opname
+// RecalculateSessionSummary menghitung ulang total kecocokan, deviasi, dan progres hitung pada sesi opname
 func (s *OpnameService) RecalculateSessionSummary(opnameID uint) {
 	var items []domain.StockOpnameItem
 	s.DB.Where("stock_opname_id = ?", opnameID).Find(&items)
@@ -316,10 +588,14 @@ func (s *OpnameService) RecalculateSessionSummary(opnameID uint) {
 	matched := 0
 	deficit := 0
 	surplus := 0
+	counted := 0
 	var totalDiffQty float64 = 0
 	var totalDiffValue float64 = 0
 
 	for _, it := range items {
+		if it.IsCounted {
+			counted++
+		}
 		totalDiffQty += it.DiscrepancyQty
 		totalDiffValue += it.DiscrepancyValue
 		if math.Abs(it.DiscrepancyQty) < 0.0001 {
@@ -332,6 +608,8 @@ func (s *OpnameService) RecalculateSessionSummary(opnameID uint) {
 	}
 
 	s.DB.Model(&domain.StockOpname{}).Where("id = ?", opnameID).Updates(map[string]interface{}{
+		"total_items":      len(items),
+		"total_counted":    counted,
 		"total_matched":    matched,
 		"total_deficit":    deficit,
 		"total_surplus":    surplus,
@@ -374,8 +652,42 @@ func (s *OpnameService) SubmitForApproval(opnameID uint, notes string) (*domain.
 	return &opname, nil
 }
 
+// ReopenDraft mengembalikan sesi Waiting Approval ke status Draft jika tim SO masih perlu melengkapi hitungan
+func (s *OpnameService) ReopenDraft(opnameID uint) (*domain.StockOpname, error) {
+	var opname domain.StockOpname
+	if err := s.DB.First(&opname, opnameID).Error; err != nil {
+		return nil, errors.New("sesi opname tidak ditemukan")
+	}
+
+	if opname.Status != "Waiting Approval" {
+		return nil, fmt.Errorf("hanya sesi berstatus Waiting Approval yang dapat dikembalikan ke Draft (status saat ini: %s)", opname.Status)
+	}
+
+	if err := s.DB.Model(&opname).Update("status", "Draft").Error; err != nil {
+		return nil, fmt.Errorf("gagal mengembalikan sesi ke Draft: %w", err)
+	}
+
+	opname.Status = "Draft"
+	if s.SSE != nil {
+		payload := map[string]interface{}{
+			"stock_opname_id": opnameID,
+			"status":          opname.Status,
+		}
+		s.SSE.Broadcast(fmt.Sprintf("opname:%d", opnameID), "status_changed", payload)
+		s.SSE.Broadcast("opname:all", "status_changed", payload)
+	}
+	return &opname, nil
+}
+
 // ApproveSession menyetujui dokumen dan menerapkan penyesuaian stok cabang serta sinkronisasi stok global Hybrid secara atomik
 func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domain.StockOpname, error) {
+	return s.ApproveSessionWithOptions(opnameID, approverID, domain.ApproveOpnameRequest{})
+}
+
+// ApproveSessionWithOptions menyetujui dokumen opname dengan dukungan penuh SO multi-hari:
+// - Menghitung seluruh mutasi stok pasca-hitung (SALE, SALE_ROLLBACK, PURCHASE, PURCHASE_RELEASE, PURCHASE_CANCEL, RETUR_*, MANUAL_EDIT)
+// - Mendukung OnlyCounted=true untuk hanya menerapkan barang yang benar-benar sudah dihitung (sisa ditandai Skipped=true tanpa menimpa stok)
+func (s *OpnameService) ApproveSessionWithOptions(opnameID uint, approverID string, opts domain.ApproveOpnameRequest) (*domain.StockOpname, error) {
 	tx := s.DB.Begin()
 	defer func() {
 		if r := recover(); r != nil {
@@ -400,55 +712,60 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 
 	loc := NormalizeStockLocation(opname.Location)
 
-	var items []domain.StockOpnameItem
-	if err := tx.Where("stock_opname_id = ?", opnameID).Find(&items).Error; err != nil {
+	var allItems []domain.StockOpnameItem
+	if err := tx.Where("stock_opname_id = ?", opnameID).Find(&allItems).Error; err != nil {
 		tx.Rollback()
 		return nil, fmt.Errorf("gagal mengambil rincian opname: %w", err)
 	}
 
-	now := time.Now()
-	productIDs := make([]uint, 0, len(items))
-	productIDSet := make(map[uint]bool, len(items))
-	var minCountedTime time.Time
+	targetItems := make([]domain.StockOpnameItem, 0, len(allItems))
+	skippedItemIDs := make([]uint, 0)
+	countedTotal := 0
+	for _, item := range allItems {
+		if item.IsCounted {
+			countedTotal++
+		}
+		if opts.OnlyCounted && !item.IsCounted {
+			skippedItemIDs = append(skippedItemIDs, item.ID)
+			continue
+		}
+		targetItems = append(targetItems, item)
+	}
 
-	for _, item := range items {
+	if opts.OnlyCounted && len(targetItems) == 0 {
+		tx.Rollback()
+		return nil, errors.New("belum ada barang yang ditandai sudah dihitung pada sesi ini")
+	}
+
+	if len(skippedItemIDs) > 0 {
+		for start := 0; start < len(skippedItemIDs); start += 500 {
+			end := start + 500
+			if end > len(skippedItemIDs) {
+				end = len(skippedItemIDs)
+			}
+			if err := tx.Model(&domain.StockOpnameItem{}).
+				Where("id IN ?", skippedItemIDs[start:end]).
+				Update("skipped", true).Error; err != nil {
+				tx.Rollback()
+				return nil, fmt.Errorf("gagal menandai item yang dilewati: %w", err)
+			}
+		}
+	}
+
+	now := time.Now()
+	productIDs := make([]uint, 0, len(targetItems))
+	productIDSet := make(map[uint]bool, len(targetItems))
+
+	for _, item := range targetItems {
 		if !productIDSet[item.ProductID] {
 			productIDSet[item.ProductID] = true
 			productIDs = append(productIDs, item.ProductID)
 		}
-		ct := item.UpdatedAt
-		if ct.IsZero() {
-			ct = item.CreatedAt
-		}
-		if minCountedTime.IsZero() || ct.Before(minCountedTime) {
-			minCountedTime = ct
-		}
 	}
 
-	// 1. Batch tarik penjualan kasir yang terjadi SETELAH item mulai dihitung di cabang terkait (O(1) query)
-	type recentSaleRow struct {
-		ProductID uint
-		Qty       float64
-		CreatedAt time.Time
-	}
-	salesByProd := make(map[uint][]recentSaleRow)
-	if !minCountedTime.IsZero() && len(productIDs) > 0 {
-		var recentSales []recentSaleRow
-		salesQuery := tx.Model(&domain.Sales{}).
-			Select("product_id, qty, created_at").
-			Where("created_at > ?", minCountedTime)
-		if strings.EqualFold(loc, "Toko Utama") {
-			salesQuery = salesQuery.Where("location = ? OR location = ? OR LOWER(location) = 'pusat' OR location = '' OR location IS NULL", loc, strings.TrimPrefix(loc, "Toko "))
-		} else {
-			salesQuery = salesQuery.Where("location = ? OR location = ?", loc, strings.TrimPrefix(loc, "Toko "))
-		}
-		_ = salesQuery.Find(&recentSales).Error
-		for _, sr := range recentSales {
-			if productIDSet[sr.ProductID] {
-				salesByProd[sr.ProductID] = append(salesByProd[sr.ProductID], sr)
-			}
-		}
-	}
+	// 1. Batch tarik SELURUH mutasi kartu stok (penjualan, pembelian, retur, edit manual)
+	//    yang terjadi SETELAH masing-masing barang dihitung fisik di cabang terkait (O(1) query)
+	postCountDeltaByProd := computePostCountMovements(tx, loc, targetItems)
 
 	// 2. Lock & ambil seluruh ProductStock cabang terkait dalam 1 batch query
 	var existingPS []domain.ProductStock
@@ -464,24 +781,13 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 	}
 
 	newStocksToCreate := make([]domain.ProductStock, 0)
-	movementsToCreate := make([]domain.StockMovement, 0, len(items))
+	movementsToCreate := make([]domain.StockMovement, 0, len(targetItems))
 
-	for _, item := range items {
-		// Hitung mutasi penjualan kasir yang terjadi SETELAH item ini dihitung fisik (counted_at / item.UpdatedAt)
-		countedTime := item.UpdatedAt
-		if countedTime.IsZero() {
-			countedTime = item.CreatedAt
-		}
+	for _, item := range targetItems {
+		netDeltaAfterCount := postCountDeltaByProd[item.ProductID]
 
-		var salesAfterCount float64 = 0
-		for _, sr := range salesByProd[item.ProductID] {
-			if sr.CreatedAt.After(countedTime) {
-				salesAfterCount += sr.Qty
-			}
-		}
-
-		// Saldo sesudah = Hasil hitung fisik dikurangi penjualan yang baru saja laku setelah dihitung
-		saldoSesudah := item.PhysicalQty - salesAfterCount
+		// Saldo sesudah = Hasil hitung fisik + seluruh mutasi bersih (penjualan/pembelian/retur) pasca-hitung
+		saldoSesudah := item.PhysicalQty + netDeltaAfterCount
 		if saldoSesudah < 0 {
 			saldoSesudah = 0
 		}
@@ -515,6 +821,9 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 		}
 
 		movementNotes := fmt.Sprintf("Penyesuaian Opname: %s", item.Reason)
+		if math.Abs(netDeltaAfterCount) > 0.0001 {
+			movementNotes += fmt.Sprintf(" [Mutasi pasca-hitung: %+.0f]", netDeltaAfterCount)
+		}
 		if item.Notes != "" {
 			movementNotes += fmt.Sprintf(" (%s)", item.Notes)
 		}
@@ -564,7 +873,7 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 		_ = tx.Table("stock_opname_items AS soi").
 			Select("DISTINCT soi.product_id, so.location").
 			Joins("JOIN stock_opnames AS so ON so.id = soi.stock_opname_id").
-			Where("so.status = ? AND so.deleted_at IS NULL AND soi.deleted_at IS NULL", "Completed").
+			Where("so.status = ? AND so.deleted_at IS NULL AND soi.deleted_at IS NULL AND soi.skipped = ?", "Completed", false).
 			Scan(&completedRows).Error
 
 		completedLocs := make(map[uint]map[string]bool, len(productIDs))
@@ -657,6 +966,7 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 	opname.Status = "Completed"
 	opname.ApproverID = &approverID
 	opname.CompletedAt = &now
+	opname.TotalCounted = countedTotal
 
 	if err := tx.Save(&opname).Error; err != nil {
 		tx.Rollback()
@@ -670,6 +980,8 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 	opname.GlobalStockUpdatedCount = globalUpdatedCount
 	opname.GlobalStockRaisedCount = globalRaisedCount
 	opname.GlobalStockFullSyncCount = globalFullSyncCount
+	opname.AppliedItemsCount = len(targetItems)
+	opname.SkippedItemsCount = len(skippedItemIDs)
 
 	if s.SSE != nil {
 		payload := map[string]interface{}{
@@ -679,6 +991,8 @@ func (s *OpnameService) ApproveSession(opnameID uint, approverID string) (*domai
 			"global_stock_updated_count": globalUpdatedCount,
 			"global_stock_raised_count":  globalRaisedCount,
 			"global_stock_full_sync":     globalFullSyncCount,
+			"applied_items_count":        len(targetItems),
+			"skipped_items_count":        len(skippedItemIDs),
 		}
 		s.SSE.Broadcast(fmt.Sprintf("opname:%d", opnameID), "status_changed", payload)
 		s.SSE.Broadcast("opname:all", "status_changed", payload)
@@ -742,7 +1056,7 @@ func (s *OpnameService) GetGlobalStockSyncPreview() (*domain.GlobalStockSyncResu
 	if err := s.DB.Table("stock_opname_items AS soi").
 		Select("DISTINCT soi.product_id").
 		Joins("JOIN stock_opnames AS so ON so.id = soi.stock_opname_id").
-		Where("so.status = ? AND so.deleted_at IS NULL AND soi.deleted_at IS NULL", "Completed").
+		Where("so.status = ? AND so.deleted_at IS NULL AND soi.deleted_at IS NULL AND soi.skipped = ?", "Completed", false).
 		Pluck("soi.product_id", &productIDs).Error; err != nil {
 		return nil, fmt.Errorf("gagal memeriksa produk hasil SO: %w", err)
 	}
@@ -801,7 +1115,7 @@ func (s *OpnameService) GetGlobalStockSyncPreview() (*domain.GlobalStockSyncResu
 }
 
 // SyncGlobalStockFromOpname mengeksekusi finalisasi & sinkronisasi products.saldo = max(SUM(product_stocks.saldo), 0)
-// untuk seluruh produk yang sudah memiliki minimal 1 sesi Stock Opname berstatus Completed
+// untuk seluruh produk yang sudah memiliki minimal 1 sesi Stock Opname berstatus Completed (tidak dilewati)
 func (s *OpnameService) SyncGlobalStockFromOpname(userID string) (*domain.GlobalStockSyncResult, error) {
 	tx := s.DB.Begin()
 	defer func() {
@@ -816,7 +1130,7 @@ func (s *OpnameService) SyncGlobalStockFromOpname(userID string) (*domain.Global
 	if err := tx.Table("stock_opname_items AS soi").
 		Select("DISTINCT soi.product_id").
 		Joins("JOIN stock_opnames AS so ON so.id = soi.stock_opname_id").
-		Where("so.status = ? AND so.deleted_at IS NULL AND soi.deleted_at IS NULL", "Completed").
+		Where("so.status = ? AND so.deleted_at IS NULL AND soi.deleted_at IS NULL AND soi.skipped = ?", "Completed", false).
 		Pluck("soi.product_id", &productIDs).Error; err != nil {
 		tx.Rollback()
 		return nil, fmt.Errorf("gagal mengambil daftar produk hasil SO: %w", err)
@@ -937,7 +1251,7 @@ func (s *OpnameService) CancelSession(opnameID uint, userID string) (*domain.Sto
 	return &opname, nil
 }
 
-// GetSession mengambil rincian sesi dokumen opname lengkap dengan produk
+// GetSession mengambil rincian sesi dokumen opname lengkap dengan produk serta preview mutasi pasca-hitung
 func (s *OpnameService) GetSession(opnameID uint) (*domain.StockOpname, error) {
 	var opname domain.StockOpname
 	if err := s.DB.
@@ -946,6 +1260,38 @@ func (s *OpnameService) GetSession(opnameID uint) (*domain.StockOpname, error) {
 		First(&opname, opnameID).Error; err != nil {
 		return nil, errors.New("sesi opname tidak ditemukan")
 	}
+
+	countedItems := make([]domain.StockOpnameItem, 0, len(opname.Items))
+	for _, it := range opname.Items {
+		if it.IsCounted {
+			countedItems = append(countedItems, it)
+		}
+	}
+	opname.TotalCounted = len(countedItems)
+
+	// Untuk sesi yang masih berjalan (Draft / Waiting Approval), sertakan live preview mutasi pasca-hitung
+	if (opname.Status == "Draft" || opname.Status == "Waiting Approval") && len(countedItems) > 0 {
+		deltaMap := computePostCountMovements(s.DB, opname.Location, countedItems)
+		for i := range opname.Items {
+			if opname.Items[i].IsCounted {
+				d := deltaMap[opname.Items[i].ProductID]
+				opname.Items[i].PostCountDelta = d
+				est := opname.Items[i].PhysicalQty + d
+				if est < 0 {
+					est = 0
+				}
+				opname.Items[i].EstimatedFinalQty = est
+			} else {
+				opname.Items[i].PostCountDelta = 0
+				opname.Items[i].EstimatedFinalQty = opname.Items[i].PhysicalQty
+			}
+		}
+	} else {
+		for i := range opname.Items {
+			opname.Items[i].EstimatedFinalQty = opname.Items[i].PhysicalQty
+		}
+	}
+
 	return &opname, nil
 }
 

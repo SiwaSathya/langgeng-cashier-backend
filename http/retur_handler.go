@@ -1,13 +1,12 @@
 package http
 
 import (
+	"backend-cashier/domain"
 	"backend-cashier/service"
-	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/gofiber/fiber/v2"
-	"github.com/golang-jwt/jwt/v4"
 )
 
 type ReturHandler struct {
@@ -22,54 +21,27 @@ func (h *ReturHandler) RegisterRoutes(router fiber.Router) {
 	api := router.Group("/api")
 	api.Post("/retur", h.PostRetur)
 	api.Get("/retur", h.GetReturList)
-	api.Post("/retur/direct", h.PostDirectRetur) // Rute baru: Retur produk langsung tanpa nota
+	api.Post("/retur/direct", h.PostDirectRetur)
+	api.Post("/retur/:id/approve", h.ApproveRetur)
+	api.Post("/retur/:id/reject", h.RejectRetur)
+	api.Post("/retur/:id/cancel", h.CancelPendingRetur)
 	api.Put("/retur/:id/batal", h.CancelRetur)
 	api.Put("/retur/:id/distributor", h.ToDistributor)
 	api.Put("/retur/:id/selesai", h.CompleteRetur)
 }
 
-// Helper untuk mengekstrak identitas user dari JWT Token atau custom header
-func extractReturUser(c *fiber.Ctx) (*string, string, string) {
-	// 1. Cek JWT Bearer Authorization header
-	authHeader := c.Get("Authorization")
-	if authHeader != "" {
-		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-		tokenStr = strings.TrimSpace(tokenStr)
-		if tokenStr != "" {
-			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
-				return service.GetJWTSecret(), nil
-			})
-			if err == nil && token != nil {
-				if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-					var userID *string
-					if uid, exists := claims["user_id"]; exists && uid != nil {
-						strUID := fmt.Sprintf("%v", uid)
-						if strUID != "" && strUID != "<nil>" {
-							userID = &strUID
-						}
-					}
-					var userName string
-					if n, exists := claims["name"]; exists && n != nil {
-						userName = fmt.Sprintf("%v", n)
-					}
-					var userRole string
-					if r, exists := claims["role"]; exists && r != nil {
-						userRole = fmt.Sprintf("%v", r)
-					}
-					return userID, userName, userRole
-				}
-			}
-		}
+func returErrorStatus(err error) int {
+	if err == nil {
+		return fiber.StatusOK
 	}
-
-	// 2. Cek Custom Request Headers
-	if hID := c.Get("X-User-Id"); hID != "" {
-		hName := c.Get("X-User-Name")
-		hRole := c.Get("X-User-Role")
-		return &hID, hName, hRole
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "akses ditolak") {
+		return fiber.StatusForbidden
 	}
-
-	return nil, "", ""
+	if strings.Contains(msg, "tidak ditemukan") {
+		return fiber.StatusNotFound
+	}
+	return fiber.StatusBadRequest
 }
 
 func (h *ReturHandler) PostRetur(c *fiber.Ctx) error {
@@ -81,16 +53,22 @@ func (h *ReturHandler) PostRetur(c *fiber.Ctx) error {
 		})
 	}
 
-	// Auto-enrich user identity jika belum disediakan di payload body
-	tokenUID, tokenName, tokenRole := extractReturUser(c)
-	if req.UserID == nil && tokenUID != nil {
-		req.UserID = tokenUID
+	// Anti-Spoofing Identitas Retur: selalu paksa identitas dari JWT terverifikasi bila tersedia
+	actor := extractEditRequestActor(c)
+	if actor.UserID != "" {
+		uid := actor.UserID
+		req.UserID = &uid
 	}
-	if req.UserName == "" && tokenName != "" {
-		req.UserName = tokenName
+	if actor.Name != "" {
+		req.UserName = actor.Name
 	}
-	if req.UserRole == "" && tokenRole != "" {
-		req.UserRole = tokenRole
+	if actor.Role != "" {
+		req.UserRole = actor.Role
+	}
+	if actor.Location != "" {
+		if !service.IsAutoApproveEditRole(actor.Role) || strings.TrimSpace(req.Location) == "" {
+			req.Location = actor.Location
+		}
 	}
 
 	if req.Status == "" {
@@ -99,14 +77,25 @@ func (h *ReturHandler) PostRetur(c *fiber.Ctx) error {
 
 	result, err := h.returService.CreateRetur(req)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{
 			"error": err.Error(),
 		})
 	}
 
+	if result.ApprovalStatus == "Pending" {
+		return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+			"message":          "Pengajuan retur telah dikirim ke Inbox Admin / Super Admin untuk persetujuan",
+			"pending_approval": true,
+			"auto_approved":    false,
+			"data":             result,
+		})
+	}
+
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"message": "Retur berhasil diproses",
-		"data":    result,
+		"message":          "Retur berhasil diproses dan disetujui otomatis",
+		"pending_approval": false,
+		"auto_approved":    true,
+		"data":             result,
 	})
 }
 
@@ -119,66 +108,182 @@ func (h *ReturHandler) PostDirectRetur(c *fiber.Ctx) error {
 		})
 	}
 
-	// Auto-enrich user identity jika belum disediakan di payload body
-	tokenUID, tokenName, tokenRole := extractReturUser(c)
-	if req.UserID == nil && tokenUID != nil {
-		req.UserID = tokenUID
+	// Anti-Spoofing Identitas Retur: selalu paksa identitas dari JWT terverifikasi bila tersedia
+	actor := extractEditRequestActor(c)
+	if actor.UserID != "" {
+		uid := actor.UserID
+		req.UserID = &uid
 	}
-	if req.UserName == "" && tokenName != "" {
-		req.UserName = tokenName
+	if actor.Name != "" {
+		req.UserName = actor.Name
 	}
-	if req.UserRole == "" && tokenRole != "" {
-		req.UserRole = tokenRole
+	if actor.Role != "" {
+		req.UserRole = actor.Role
+	}
+	if actor.Location != "" {
+		if !service.IsAutoApproveEditRole(actor.Role) || strings.TrimSpace(req.Location) == "" {
+			req.Location = actor.Location
+		}
 	}
 
 	if req.Status == "" {
-		req.Status = "Retur Sukses"
+		req.Status = "Retur ke Distributor"
 	}
 
 	result, err := h.returService.CreateDirectRetur(req)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{
 			"error": err.Error(),
 		})
 	}
 
+	if result.ApprovalStatus == "Pending" {
+		return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+			"message":          "Pengajuan retur produk langsung telah dikirim ke Inbox Admin / Super Admin untuk persetujuan",
+			"pending_approval": true,
+			"auto_approved":    false,
+			"data":             result,
+		})
+	}
+
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"message": "Retur langsung berhasil diproses",
-		"data":    result,
+		"message":          "Retur langsung berhasil diproses dan disetujui otomatis",
+		"pending_approval": false,
+		"auto_approved":    true,
+		"data":             result,
 	})
 }
 
 func (h *ReturHandler) GetReturList(c *fiber.Ctx) error {
-	results, err := h.returService.GetAllRetur()
+	actor := extractEditRequestActor(c)
+	var filter domain.ReturFilter
+	_ = c.QueryParser(&filter)
+
+	results, err := h.returService.GetRetursFiltered(actor, filter)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.Status(fiber.StatusOK).JSON(results)
 }
 
-func (h *ReturHandler) CancelRetur(c *fiber.Ctx) error {
-	id, _ := strconv.Atoi(c.Params("id"))
-	result, err := h.returService.BatalkanRetur(uint(id))
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+func (h *ReturHandler) ApproveRetur(c *fiber.Ctx) error {
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID retur tidak valid"})
 	}
-	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Retur berhasil dibatalkan", "data": result})
+
+	actor := extractEditRequestActor(c)
+	if !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak menyetujui pengajuan retur",
+		})
+	}
+
+	var payload domain.ReviewApprovalPayload
+	_ = c.BodyParser(&payload)
+
+	result, err := h.returService.ApproveRetur(uint(id), payload.ReviewNote, actor)
+	if err != nil {
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{
+		"message": "Pengajuan retur berhasil disetujui, stok & pembukuan telah diperbarui",
+		"data":    result,
+	})
+}
+
+func (h *ReturHandler) RejectRetur(c *fiber.Ctx) error {
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID retur tidak valid"})
+	}
+
+	actor := extractEditRequestActor(c)
+	if !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak menolak pengajuan retur",
+		})
+	}
+
+	var payload domain.ReviewApprovalPayload
+	_ = c.BodyParser(&payload)
+
+	result, err := h.returService.RejectRetur(uint(id), payload.ReviewNote, actor)
+	if err != nil {
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{
+		"message": "Pengajuan retur telah ditolak. Stok dan nota penjualan tetap utuh.",
+		"data":    result,
+	})
+}
+
+func (h *ReturHandler) CancelPendingRetur(c *fiber.Ctx) error {
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID retur tidak valid"})
+	}
+
+	actor := extractEditRequestActor(c)
+	result, err := h.returService.CancelPendingRetur(uint(id), actor)
+	if err != nil {
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{
+		"message": "Pengajuan retur yang masih menunggu approval berhasil dibatalkan",
+		"data":    result,
+	})
+}
+
+func (h *ReturHandler) CancelRetur(c *fiber.Ctx) error {
+	actor := extractEditRequestActor(c)
+	if actor.Role != "" && !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak membatalkan retur yang sudah disetujui",
+		})
+	}
+
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID retur tidak valid"})
+	}
+	result, err := h.returService.BatalkanRetur(uint(id), actor)
+	if err != nil {
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Retur berhasil dibatalkan & data penjualan/stok dipulihkan", "data": result})
 }
 
 func (h *ReturHandler) ToDistributor(c *fiber.Ctx) error {
-	id, _ := strconv.Atoi(c.Params("id"))
-	result, err := h.returService.KirimKeDistributor(uint(id))
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID retur tidak valid"})
+	}
+	actor := extractEditRequestActor(c)
+	var body struct {
+		DistributorRef string `json:"distributor_ref"`
+	}
+	_ = c.BodyParser(&body)
+
+	result, err := h.returService.KirimKeDistributor(uint(id), body.DistributorRef, actor)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Status berubah: Dikirim ke distributor", "data": result})
 }
 
 func (h *ReturHandler) CompleteRetur(c *fiber.Ctx) error {
-	id, _ := strconv.Atoi(c.Params("id"))
-	result, err := h.returService.SelesaikanRetur(uint(id))
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	id, err := strconv.Atoi(c.Params("id"))
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID retur tidak valid"})
 	}
-	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Retur distributor selesai, stok bertambah", "data": result})
+	actor := extractEditRequestActor(c)
+	result, err := h.returService.SelesaikanRetur(uint(id), actor)
+	if err != nil {
+		return c.Status(returErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{"message": "Retur distributor selesai", "data": result})
 }

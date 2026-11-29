@@ -33,7 +33,7 @@ func TestUserAndAttendanceService(t *testing.T) {
 		Name:     "Test Employee",
 		Username: testUsername,
 		Password: "password123",
-		Location: "Pusat",
+		Location: "Toko Utama",
 		Role:     "kasir",
 	}
 

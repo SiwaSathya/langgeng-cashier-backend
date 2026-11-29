@@ -349,9 +349,10 @@ func GroupSalesByInvoice(sales []domain.Sales) []domain.SalesTransactionGroup {
 				IsDp:           s.IsDp,
 				Status:         s.Status,
 				Shift:          s.Shift,
-				TotalNetto:     s.TotalNetto,
-				TotalQty:       s.Qty,
-				IsBon:          s.IsBon,
+				TotalNetto:       s.TotalNetto,
+				TotalQty:         s.Qty,
+				TotalReturnedQty: s.ReturnedQty,
+				IsBon:            s.IsBon,
 				Items:          []domain.Sales{s},
 				PaymentMethods: append([]domain.PaymentMethod{}, s.PaymentMethods...),
 			}
@@ -361,6 +362,7 @@ func GroupSalesByInvoice(sales []domain.Sales) []domain.SalesTransactionGroup {
 			groups[idx].Items = append(groups[idx].Items, s)
 			groups[idx].TotalNetto += s.TotalNetto
 			groups[idx].TotalQty += s.Qty
+			groups[idx].TotalReturnedQty += s.ReturnedQty
 			if len(s.PaymentMethods) > 0 {
 				groups[idx].PaymentMethods = append(groups[idx].PaymentMethods, s.PaymentMethods...)
 			}
@@ -1001,62 +1003,97 @@ func (s *TransactionService) UpdateSalesShift(shift uint, location string) error
 	})
 }
 
-func (s *TransactionService) DeleteSales(identifier string) error {
+func (s *TransactionService) deleteSalesTx(tx *gorm.DB, identifier string, actorID string) (string, error) {
 	var salesList []domain.Sales
+	var invoice string
 
-	return s.DB.Transaction(func(tx *gorm.DB) error {
-		var invoice string
+	if id, err := strconv.Atoi(identifier); err == nil && id > 0 {
+		var singleSale domain.Sales
+		if err := tx.First(&singleSale, id).Error; err != nil {
+			return "", errors.New("data transaksi tidak ditemukan")
+		}
+		invoice = singleSale.Invoice
+	} else {
+		invoice = strings.TrimSpace(identifier)
+	}
 
-		if id, err := strconv.Atoi(identifier); err == nil && id > 0 {
-			var singleSale domain.Sales
-			if err := tx.First(&singleSale, id).Error; err != nil {
-				return errors.New("data transaksi tidak ditemukan")
+	if invoice == "" {
+		return "", errors.New("nomor nota / invoice tidak valid")
+	}
+
+	if err := tx.Where("invoice = ?", invoice).Find(&salesList).Error; err != nil || len(salesList) == 0 {
+		return "", errors.New("data transaksi penjualan tidak ditemukan")
+	}
+
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "SYSTEM"
+	}
+
+	var salesIDs []uint
+	for _, item := range salesList {
+		salesIDs = append(salesIDs, item.ID)
+		if item.ProductID > 0 && item.Qty > 0 {
+			var prod domain.Product
+			if err := tx.First(&prod, item.ProductID).Error; err == nil {
+				if err := tx.Model(&domain.Product{}).Where("id = ?", prod.ID).Update("saldo", gorm.Expr("saldo + ?", item.Qty)).Error; err != nil {
+					return "", err
+				}
+				_ = AdjustProductStock(tx, prod.ID, item.Location, item.Qty, "SALE_ROLLBACK", invoice, fmt.Sprintf("Pembatalan Penjualan (#%s)", invoice), actorID)
 			}
-			invoice = singleSale.Invoice
-		} else {
-			invoice = identifier
 		}
+	}
 
-		if invoice == "" {
-			return errors.New("nomor nota / invoice tidak valid")
+	// 1. Hapus payment methods terkait
+	if len(salesIDs) > 0 {
+		if err := tx.Where("sales_id IN ?", salesIDs).Delete(&domain.PaymentMethod{}).Error; err != nil {
+			return "", err
 		}
+	}
 
-		if err := tx.Where("invoice = ?", invoice).Find(&salesList).Error; err != nil || len(salesList) == 0 {
-			return errors.New("data transaksi penjualan tidak ditemukan")
-		}
+	// 2. Hapus jurnal otomatis
+	entryNumber := fmt.Sprintf("JV-SALES-%s", invoice)
+	var journal domain.JournalEntry
+	if err := tx.Where("entry_number = ?", entryNumber).First(&journal).Error; err == nil {
+		tx.Where("journal_entry_id = ?", journal.ID).Delete(&domain.JournalItem{})
+		tx.Delete(&journal)
+	}
 
-		var salesIDs []uint
-		for _, item := range salesList {
-			salesIDs = append(salesIDs, item.ID)
-			if item.ProductID > 0 && item.Qty > 0 {
-				var prod domain.Product
-				if err := tx.First(&prod, item.ProductID).Error; err == nil {
-					tx.Model(&prod).Update("saldo", prod.Saldo+item.Qty)
-					_ = AdjustProductStock(tx, prod.ID, item.Location, item.Qty, "SALE_ROLLBACK", invoice, fmt.Sprintf("Pembatalan Penjualan (#%s)", invoice), "SYSTEM")
+	// 2b. Bersihkan pengajuan retur Pending agar tidak menjadi orphan & hapus jurnal retur terkait nota ini
+	if len(salesIDs) > 0 {
+		_ = tx.Model(&domain.Retur{}).
+			Where("sales_id IN ? AND approval_status = ?", salesIDs, "Pending").
+			Updates(map[string]interface{}{
+				"approval_status": "Cancelled",
+				"status":          "Dibatalkan (Nota Dihapus)",
+				"review_note":     "Otomatis dibatalkan karena nota penjualan asal telah dihapus",
+				"updated_at":      time.Now(),
+			}).Error
+
+		if s.AccountingSvc != nil {
+			var linkedReturs []domain.Retur
+			if err := tx.Where("sales_id IN ?", salesIDs).Find(&linkedReturs).Error; err == nil {
+				for _, lr := range linkedReturs {
+					s.AccountingSvc.ReverseReturJournal(tx, lr.ID)
 				}
 			}
 		}
+	}
 
-		// 1. Hapus payment methods terkait
-		if len(salesIDs) > 0 {
-			if err := tx.Where("sales_id IN ?", salesIDs).Delete(&domain.PaymentMethod{}).Error; err != nil {
-				return err
-			}
-		}
+	// 3. Hapus piutang
+	tx.Where("sales_invoice = ?", invoice).Delete(&domain.PiutangDagang{})
 
-		// 2. Hapus jurnal otomatis
-		entryNumber := fmt.Sprintf("JV-SALES-%s", invoice)
-		var journal domain.JournalEntry
-		if err := tx.Where("entry_number = ?", entryNumber).First(&journal).Error; err == nil {
-			tx.Where("journal_entry_id = ?", journal.ID).Delete(&domain.JournalItem{})
-			tx.Delete(&journal)
-		}
+	// 4. Hapus baris penjualan
+	if err := tx.Where("invoice = ?", invoice).Delete(&domain.Sales{}).Error; err != nil {
+		return "", err
+	}
 
-		// 3. Hapus piutang
-		tx.Where("sales_invoice = ?", invoice).Delete(&domain.PiutangDagang{})
+	return invoice, nil
+}
 
-		// 4. Hapus baris penjualan
-		return tx.Where("invoice = ?", invoice).Delete(&domain.Sales{}).Error
+func (s *TransactionService) DeleteSales(identifier string) error {
+	return s.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := s.deleteSalesTx(tx, identifier, "SYSTEM")
+		return err
 	})
 }
 

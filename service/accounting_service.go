@@ -601,56 +601,86 @@ func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate,
 		}
 	}
 
-	var cards []domain.LedgerAccountCard
+	if len(accounts) == 0 {
+		return []domain.LedgerAccountCard{}, nil
+	}
 
+	accountIDs := make([]uint, 0, len(accounts))
 	for _, acc := range accounts {
-		var priorDebet, priorKredit float64
-		priorQ := s.DB.Table("journal_items").
-			Joins("JOIN journal_entries ON journal_entries.id = journal_items.journal_entry_id").
-			Where("journal_items.account_id = ? AND journal_entries.date < ?", acc.ID, startDate+" 00:00:00")
+		accountIDs = append(accountIDs, acc.ID)
+	}
 
-		if location != "" && !strings.EqualFold(location, "Semua Toko") {
-			priorQ = priorQ.Where("journal_entries.location = ?", location)
-		}
+	// 1. Batched query saldo sebelum periode (menggantikan N query terpisah) + abaikan baris soft-deleted
+	type priorAgg struct {
+		AccountID uint
+		Debet     float64
+		Kredit    float64
+	}
+	var priorAggs []priorAgg
+	priorQ := s.DB.Table("journal_items").
+		Select("journal_items.account_id, COALESCE(SUM(journal_items.debet), 0) AS debet, COALESCE(SUM(journal_items.kredit), 0) AS kredit").
+		Joins("JOIN journal_entries ON journal_entries.id = journal_items.journal_entry_id").
+		Where("journal_items.deleted_at IS NULL AND journal_entries.deleted_at IS NULL").
+		Where("journal_items.account_id IN ? AND journal_entries.date < ?", accountIDs, startDate+" 00:00:00")
 
-		priorQ.Select("COALESCE(SUM(journal_items.debet), 0), COALESCE(SUM(journal_items.kredit), 0)").
-			Row().Scan(&priorDebet, &priorKredit)
+	if location != "" && !strings.EqualFold(location, "Semua Toko") {
+		priorQ = priorQ.Where("journal_entries.location = ?", location)
+	}
+	if err := priorQ.Group("journal_items.account_id").Scan(&priorAggs).Error; err != nil {
+		return nil, err
+	}
 
+	priorMap := make(map[uint]priorAgg, len(priorAggs))
+	for _, p := range priorAggs {
+		priorMap[p.AccountID] = p
+	}
+
+	// 2. Batched query seluruh mutasi periode dalam 1 round-trip DB + fallback deskripsi via NULLIF
+	type rowResult struct {
+		ID          uint
+		AccountID   uint
+		Date        time.Time
+		EntryNumber string
+		Description string
+		Reference   string
+		Debet       float64
+		Kredit      float64
+	}
+	var allRows []rowResult
+	rowsQ := s.DB.Table("journal_items").
+		Select("journal_items.id, journal_items.account_id, journal_entries.date, journal_entries.entry_number, COALESCE(NULLIF(journal_items.description, ''), journal_entries.description) as description, journal_entries.reference, journal_items.debet, journal_items.kredit").
+		Joins("JOIN journal_entries ON journal_entries.id = journal_items.journal_entry_id").
+		Where("journal_items.deleted_at IS NULL AND journal_entries.deleted_at IS NULL").
+		Where("journal_items.account_id IN ? AND journal_entries.date BETWEEN ? AND ?", accountIDs, startDate+" 00:00:00", endDate+" 23:59:59")
+
+	if location != "" && !strings.EqualFold(location, "Semua Toko") {
+		rowsQ = rowsQ.Where("journal_entries.location = ?", location)
+	}
+	if err := rowsQ.Order("journal_entries.date asc, journal_items.id asc").Scan(&allRows).Error; err != nil {
+		return nil, err
+	}
+
+	rowsByAcc := make(map[uint][]rowResult, len(accounts))
+	for _, r := range allRows {
+		rowsByAcc[r.AccountID] = append(rowsByAcc[r.AccountID], r)
+	}
+
+	cards := make([]domain.LedgerAccountCard, 0, len(accounts))
+	for _, acc := range accounts {
+		prior := priorMap[acc.ID]
 		initialBal := acc.InitialBalance
 		if acc.NormalPosition == "DEBET" {
-			initialBal += (priorDebet - priorKredit)
+			initialBal += (prior.Debet - prior.Kredit)
 		} else {
-			initialBal += (priorKredit - priorDebet)
+			initialBal += (prior.Kredit - prior.Debet)
 		}
 
-		type rowResult struct {
-			ID          uint
-			Date        time.Time
-			EntryNumber string
-			Description string
-			Reference   string
-			Debet       float64
-			Kredit      float64
-		}
-		var rows []rowResult
-
-		rowsQ := s.DB.Table("journal_items").
-			Select("journal_items.id, journal_entries.date, journal_entries.entry_number, COALESCE(journal_items.description, journal_entries.description) as description, journal_entries.reference, journal_items.debet, journal_items.kredit").
-			Joins("JOIN journal_entries ON journal_entries.id = journal_items.journal_entry_id").
-			Where("journal_items.account_id = ? AND journal_entries.date BETWEEN ? AND ?", acc.ID, startDate+" 00:00:00", endDate+" 23:59:59")
-
-		if location != "" && !strings.EqualFold(location, "Semua Toko") {
-			rowsQ = rowsQ.Where("journal_entries.location = ?", location)
-		}
-
-		rowsQ.Order("journal_entries.date asc, journal_items.id asc").
-			Scan(&rows)
-
-		var txItems []domain.LedgerTransactionItem
+		accRows := rowsByAcc[acc.ID]
+		txItems := make([]domain.LedgerTransactionItem, 0, len(accRows))
 		currentBal := initialBal
 		var totalDebet, totalKredit float64
 
-		for _, r := range rows {
+		for _, r := range accRows {
 			if acc.NormalPosition == "DEBET" {
 				currentBal += (r.Debet - r.Kredit)
 			} else {
@@ -672,7 +702,7 @@ func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate,
 			})
 		}
 
-		if len(txItems) == 0 && initialBal == 0 {
+		if accountID == 0 && len(txItems) == 0 && initialBal == 0 {
 			continue
 		}
 
@@ -1220,6 +1250,7 @@ func (s *AccountingService) EnsureStandardAccounts(tx *gorm.DB) (int, error) {
 		{Code: "2102", Name: "PPN KELUARAN", Type: "LIABILITY", NormalPosition: "KREDIT", Description: "Pajak Pertambahan Nilai Keluaran 11%"},
 		{Code: "3101", Name: "MODAL PEMILIK", Type: "EQUITY", NormalPosition: "KREDIT", Description: "Modal Pemilik Usaha"},
 		{Code: "4101", Name: "PENJUALAN", Type: "REVENUE", NormalPosition: "KREDIT", Description: "Pendapatan Hasil Penjualan Barang"},
+		{Code: "4102", Name: "RETUR PENJUALAN", Type: "REVENUE", NormalPosition: "DEBET", Description: "Retur Penjualan Barang Pelanggan (Kontra Pendapatan)"},
 		{Code: "5101", Name: "HARGA POKOK PENJUALAN", Type: "EXPENSE", NormalPosition: "DEBET", Description: "Harga Pokok Penjualan (HPP)"},
 		{Code: "5102", Name: "PEMBELIAN", Type: "EXPENSE", NormalPosition: "DEBET", Description: "Biaya Pembelian Stok Barang"},
 		{Code: "6101", Name: "GAJI PEGAWAI", Type: "EXPENSE", NormalPosition: "DEBET", Description: "Beban Gaji & Upah Karyawan"},
@@ -1391,6 +1422,26 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 			}
 		}
 
+		// Tambahkan kembali nilai retur refund yang aktif ke gross invoice agar JV-SALES (bruto) + JV-RETUR (kontra) seimbang
+		var activeRefundReturs []domain.Retur
+		if err := trx.Preload("Sales").
+			Where("sales_id IS NOT NULL AND approval_status = ? AND status NOT IN ? AND refund_amount > 0", "Approved", []string{"Retur Dibatalkan", "Retur Ditolak", "Dibatalkan (Nota Dihapus)"}).
+			Find(&activeRefundReturs).Error; err == nil {
+			for _, ret := range activeRefundReturs {
+				if strings.EqualFold(strings.TrimSpace(ret.ReturType), "exchange") {
+					continue
+				}
+				inv := strings.TrimSpace(ret.Sales.Invoice)
+				if d, ok := invMap[inv]; ok {
+					d.TotalNetto += ret.RefundAmount
+					d.AmountPaid += ret.CashRefundAmount
+					if ret.DebtReductionAmount > 0 && !d.IsBon && !d.IsDp {
+						d.IsDp = true
+					}
+				}
+			}
+		}
+
 		for _, inv := range invOrder {
 			d := invMap[inv]
 			entryNumber := fmt.Sprintf("JV-SALES-%s", d.Invoice)
@@ -1413,6 +1464,32 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 					s.AutoRecordSalesPiutang(trx, d.CustomerID, d.CustomerName, d.CustomerPhone, d.Invoice, d.TotalNetto, d.AmountPaid, d.CreatedAt)
 					summary.PiutangSynced++
 				}
+			}
+		}
+
+		// 3b. Sinkronisasi Retur Penjualan yang Disetujui (Refund -> Jurnal Kontra & Penyesuaian Piutang)
+		var approvedReturs []domain.Retur
+		if err := trx.Preload("Sales").
+			Where("sales_id IS NOT NULL AND approval_status = ? AND status NOT IN ? AND refund_amount > 0", "Approved", []string{"Retur Dibatalkan", "Retur Ditolak", "Dibatalkan (Nota Dihapus)"}).
+			Order("created_at asc, id asc").
+			Find(&approvedReturs).Error; err == nil {
+			for _, ret := range approvedReturs {
+				if strings.EqualFold(strings.TrimSpace(ret.ReturType), "exchange") {
+					continue
+				}
+				inv := strings.TrimSpace(ret.Sales.Invoice)
+				if inv == "" {
+					continue
+				}
+				loc := ret.Location
+				if loc == "" {
+					loc = ret.Sales.Location
+				}
+				s.AutoPostReturJournal(trx, ret.ID, inv, ret.RefundMethod, ret.RefundAmount, ret.CashRefundAmount, ret.DebtReductionAmount, ret.CreatedAt, loc)
+				if ret.DebtReductionAmount > 0 {
+					s.AutoAdjustPiutangOnRetur(trx, inv, ret.DebtReductionAmount, ret.Reason)
+				}
+				summary.TotalNewJournals++
 			}
 		}
 

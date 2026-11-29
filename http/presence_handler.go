@@ -76,10 +76,7 @@ func (h *PresenceHandler) Ping(c *fiber.Ctx) error {
 	role := fmt.Sprintf("%v", claims["role"])
 	location := fmt.Sprintf("%v", claims["location"])
 
-	clientIP := c.IP()
-	if fwd := c.Get("X-Forwarded-For"); fwd != "" {
-		clientIP = strings.TrimSpace(strings.Split(fwd, ",")[0])
-	}
+	clientIP := GetClientIP(c)
 
 	sessionID := req.SessionID
 	if sessionID == "" {

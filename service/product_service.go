@@ -21,10 +21,50 @@ func NewProductService(db *gorm.DB) *ProductService {
 	return &ProductService{DB: db}
 }
 
-// GET ALL: Ambil semua data produk dengan pagination dan search
-func (s *ProductService) GetAll(search string, page int, limit int) ([]domain.Product, int64, error) {
+// ResolveOfficialFilterLocation memetakan input filter lokasi (termasuk alias singkat seperti "sudirman")
+// ke salah satu dari 5 lokasi resmi. Mengembalikan "" untuk filter semua lokasi, dan error untuk lokasi tidak resmi (termasuk "Pusat").
+func ResolveOfficialFilterLocation(raw string) (string, error) {
+	rawLoc := strings.TrimSpace(raw)
+	if rawLoc == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(rawLoc)
+	switch lower {
+	case "all", "semua", "semua toko", "semua lokasi":
+		return "", nil
+	case "utama", "toko utama":
+		return "Toko Utama", nil
+	case "sudirman", "toko sudirman":
+		return "Toko Sudirman", nil
+	case "paye", "toko paye":
+		return "Toko Paye", nil
+	case "karangsokong", "gudang karangsokong", "gdg karangsokong":
+		return "Gudang Karangsokong", nil
+	case "btn", "gudang btn", "gdg btn":
+		return "Gudang BTN", nil
+	default:
+		for _, official := range OfficialStockLocations {
+			if strings.EqualFold(rawLoc, official) {
+				return official, nil
+			}
+		}
+		return "", errors.New("lokasi tidak valid; gunakan salah satu dari 5 lokasi resmi: Toko Utama, Toko Sudirman, Toko Paye, Gudang Karangsokong, Gudang BTN")
+	}
+}
+
+// GET ALL: Ambil semua data produk dengan pagination, search, dan filter opsional per lokasi resmi (hanya stok > 0)
+func (s *ProductService) GetAll(search string, page int, limit int, location ...string) ([]domain.Product, int64, error) {
 	var products []domain.Product
 	var total int64
+
+	var filterLocation string
+	if len(location) > 0 {
+		resolved, err := ResolveOfficialFilterLocation(location[0])
+		if err != nil {
+			return nil, 0, err
+		}
+		filterLocation = resolved
+	}
 
 	db := s.DB.Model(&domain.Product{}).
 		Preload("Category").
@@ -32,10 +72,18 @@ func (s *ProductService) GetAll(search string, page int, limit int) ([]domain.Pr
 		Preload("Supplier").
 		Preload("Stocks", "location IN ?", OfficialStockLocations).
 		Preload("Images").
-		Order("id desc")
+		Order("products.id desc")
 
 	if search != "" {
-		db = db.Where("nama ILIKE ? OR kode ILIKE ?", "%"+search+"%", "%"+search+"%")
+		db = db.Where("(products.nama ILIKE ? OR products.kode ILIKE ?)", "%"+search+"%", "%"+search+"%")
+	}
+
+	// Jika filter lokasi dipilih, hanya tampilkan produk yang memiliki quantity > 0 di lokasi tersebut (0, minus, atau tanpa record tidak muncul)
+	if filterLocation != "" {
+		db = db.Where(
+			"EXISTS (SELECT 1 FROM product_stocks ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND LOWER(TRIM(ps.location)) = LOWER(?) AND ps.saldo > 0)",
+			filterLocation,
+		)
 	}
 
 	if err := db.Count(&total).Error; err != nil {
@@ -174,14 +222,40 @@ func (s *ProductService) GetHistoricalStockReport(cutoffDateStr, location, searc
 	cutoffEndOfDay := time.Date(cutoffTime.Year(), cutoffTime.Month(), cutoffTime.Day(), 23, 59, 59, 999999999, cutoffTime.Location())
 	formattedCutoff := cutoffTime.Format("2006-01-02")
 
+	filterLocation, locErr := ResolveOfficialFilterLocation(location)
+	if locErr != nil {
+		return nil, locErr
+	}
+	if filterLocation != "" {
+		location = filterLocation
+	}
+
 	// 1. Ambil seluruh master produk
 	var products []domain.Product
 	pQuery := s.DB.Model(&domain.Product{}).Preload("Category").Order("nama asc")
 	if search != "" {
-		pQuery = pQuery.Where("nama ILIKE ? OR kode ILIKE ?", "%"+search+"%", "%"+search+"%")
+		pQuery = pQuery.Where("(nama ILIKE ? OR kode ILIKE ?)", "%"+search+"%", "%"+search+"%")
 	}
 	if err := pQuery.Find(&products).Error; err != nil {
 		return nil, err
+	}
+
+	// 1b. Jika lokasi spesifik dipilih, baca stok terkini per produk dari tabel product_stocks di lokasi tersebut
+	locStockMap := make(map[uint]float64)
+	if filterLocation != "" {
+		type locStockRow struct {
+			ProductID uint
+			Saldo     float64
+		}
+		var locRows []locStockRow
+		s.DB.Table("product_stocks").
+			Select("product_id, COALESCE(SUM(saldo), 0) AS saldo").
+			Where("deleted_at IS NULL AND LOWER(TRIM(location)) = LOWER(?)", filterLocation).
+			Group("product_id").
+			Scan(&locRows)
+		for _, row := range locRows {
+			locStockMap[row.ProductID] = row.Saldo
+		}
 	}
 
 	// 2. Query total penjualan (sales) setelah cutoff
@@ -192,10 +266,10 @@ func (s *ProductService) GetHistoricalStockReport(cutoffDateStr, location, searc
 	var futureSales []productQty
 	sq := s.DB.Table("sales").
 		Select("product_id, COALESCE(SUM(qty), 0) as total_qty").
-		Where("created_at > ?", cutoffEndOfDay).
+		Where("deleted_at IS NULL AND created_at > ?", cutoffEndOfDay).
 		Group("product_id")
-	if location != "" && !strings.EqualFold(location, "Semua Toko") {
-		sq = sq.Where("location = ?", location)
+	if filterLocation != "" {
+		sq = sq.Where("LOWER(TRIM(location)) = LOWER(?)", filterLocation)
 	}
 	sq.Scan(&futureSales)
 
@@ -208,10 +282,10 @@ func (s *ProductService) GetHistoricalStockReport(cutoffDateStr, location, searc
 	var futurePurchases []productQty
 	pq := s.DB.Table("purchases").
 		Select("product_id, COALESCE(SUM(qty), 0) as total_qty").
-		Where("created_at > ? OR tanggal > ?", cutoffEndOfDay, cutoffEndOfDay).
+		Where("deleted_at IS NULL AND (created_at > ? OR tanggal > ?)", cutoffEndOfDay, cutoffEndOfDay).
 		Group("product_id")
-	if location != "" && !strings.EqualFold(location, "Semua Toko") {
-		pq = pq.Where("location = ?", location)
+	if filterLocation != "" {
+		pq = pq.Where("LOWER(TRIM(location)) = LOWER(?)", filterLocation)
 	}
 	pq.Scan(&futurePurchases)
 
@@ -222,11 +296,15 @@ func (s *ProductService) GetHistoricalStockReport(cutoffDateStr, location, searc
 
 	// 4. Query total retur distributor setelah cutoff
 	var futureReturs []productQty
-	s.DB.Table("returs").
-		Select("product_id, COALESCE(SUM(1), 0) as total_qty").
-		Where("created_at > ? AND product_id IS NOT NULL", cutoffEndOfDay).
-		Group("product_id").
-		Scan(&futureReturs)
+	rq := s.DB.Table("returs").
+		Select("returs.product_id, COALESCE(SUM(1), 0) as total_qty").
+		Where("returs.deleted_at IS NULL AND returs.created_at > ? AND returs.product_id IS NOT NULL", cutoffEndOfDay).
+		Group("returs.product_id")
+	if filterLocation != "" {
+		rq = rq.Joins("JOIN sales ON sales.id = returs.sales_id AND sales.deleted_at IS NULL").
+			Where("LOWER(TRIM(sales.location)) = LOWER(?)", filterLocation)
+	}
+	rq.Scan(&futureReturs)
 
 	futureRetursMap := make(map[uint]float64)
 	for _, item := range futureReturs {
@@ -240,12 +318,19 @@ func (s *ProductService) GetHistoricalStockReport(cutoffDateStr, location, searc
 
 	for _, p := range products {
 		currentSaldo := p.Saldo
+		if filterLocation != "" {
+			currentSaldo = locStockMap[p.ID]
+		}
 		salesAfterCutoff := futureSalesMap[p.ID]
 		purchasesAfterCutoff := futurePurchasesMap[p.ID]
 		retursAfterCutoff := futureRetursMap[p.ID]
 
 		// Stok per tanggal cutoff = Stok Saat Ini + Penjualan Setelah Cutoff - Pembelian Setelah Cutoff + Retur Setelah Cutoff
 		qtyAtCutoff := currentSaldo + salesAfterCutoff - purchasesAfterCutoff + retursAfterCutoff
+		if filterLocation != "" && qtyAtCutoff <= 0 {
+			// Saat filter lokasi aktif, hanya tampilkan produk dengan stok > 0 di lokasi tersebut
+			continue
+		}
 		if qtyAtCutoff < 0 {
 			qtyAtCutoff = 0
 		}

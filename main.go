@@ -26,6 +26,9 @@ import (
 // @BasePath        /
 func main() {
 	Init()
+	if err := service.ValidateSecurityConfig(); err != nil {
+		log.Fatal(err)
+	}
 	accountingService := service.NewAccountingService(db.Postgres.DB)
 	prodService := service.NewProductService(db.Postgres.DB)
 	trxService := service.NewTransactionService(db.Postgres.DB, accountingService)
@@ -33,7 +36,7 @@ func main() {
 	masterService := service.NewMasterService(db.Postgres.DB)
 	expenseService := service.NewExpenseService(db.Postgres.DB, accountingService)
 	authService := service.NewAuthService(db.Postgres.DB)
-	returService := service.NewReturService(db.Postgres.DB)
+	returService := service.NewReturService(db.Postgres.DB, accountingService)
 	attendanceService := service.NewAttendanceService(db.Postgres.DB)
 	analyticsService := service.NewAnalyticsService(db.Postgres.DB)
 	supplierService := service.NewSupplierService(db.Postgres.DB)
@@ -59,8 +62,11 @@ func main() {
 	presenceHandler := http.NewPresenceHandler(presenceService, sseService)
 
 	app := fiber.New(fiber.Config{
-		AppName:   "Backend Cashier API",
-		BodyLimit: 2 * 1024 * 1024, // Maksimal 2 MB BodyLimit untuk mencegah Memory Exhaustion (Payload Bombs / OOM Crash di Railway)
+		AppName:     "Backend Cashier API",
+		BodyLimit:   2 * 1024 * 1024,           // Maksimal 2 MB BodyLimit untuk mencegah Memory Exhaustion (Payload Bombs / OOM Crash di Railway)
+		ProxyHeader: fiber.HeaderXForwardedFor, // Membaca IP asli client di balik reverse proxy Railway untuk Rate Limiter & Brute-Force Guard
+		ReadTimeout: 15 * time.Second,          // Anti-Slowloris DoS: tutup koneksi HTTP yang menggantung saat kirim request
+		IdleTimeout: 60 * time.Second,          // Tutup koneksi keep-alive idle agar worker 1 vCPU tidak terkuras (tetap aman untuk SSE)
 	})
 
 	// 1. Kompresi HTTP Response (Gzip/Brotli) untuk Menghemat Bandwidth Keluar (Egress) hingga 70-85%
@@ -71,41 +77,50 @@ func main() {
 	// 1. Logger Request HTTP
 	app.Use(logger.New())
 
-	// 2. CORS Middleware - Harus dipasang sebelum middleware lain agar preflight OPTIONS dijawab seketika
+	// 2. CORS Middleware - Whitelist ketat (Fail-Closed: tolak origin asing secara default)
 	app.Use(cors.New(cors.Config{
 		AllowOriginsFunc: func(origin string) bool {
-			// 1. Izinkan akses langsung via file browser (file:// mengirim Origin: null atau kosong)
-			if origin == "" || origin == "null" {
-				return true
-			}
+			isProd := service.IsProductionEnv()
 			cleanOrigin := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
-			// 2. Izinkan domain vercel resmi & preview deployment vercel
-			if cleanOrigin == "https://langgeng-cashier.vercel.app" || strings.HasSuffix(cleanOrigin, ".vercel.app") || strings.Contains(cleanOrigin, "vercel.app") {
+
+			// 1. Akses non-browser / file:// hanya diizinkan di luar production
+			if cleanOrigin == "" || cleanOrigin == "null" {
+				return !isProd
+			}
+
+			// 2. Whitelist domain frontend production resmi
+			if cleanOrigin == "https://langgeng-cashier.vercel.app" {
 				return true
 			}
-			// 3. Izinkan localhost & IP lokal untuk testing & produksi lokal
-			if strings.HasPrefix(cleanOrigin, "http://localhost:") ||
-				strings.HasPrefix(cleanOrigin, "http://127.0.0.1:") ||
-				strings.HasPrefix(cleanOrigin, "https://localhost:") ||
-				strings.HasPrefix(cleanOrigin, "https://127.0.0.1:") ||
-				cleanOrigin == "http://localhost" || cleanOrigin == "http://127.0.0.1" {
-				return true
-			}
-			// 4. Periksa apakah ada konfigurasi tambahan via environment variable ALLOWED_ORIGINS
+
+			// 3. Whitelist tambahan melalui environment variable ALLOWED_ORIGINS (dipisahkan koma)
 			if envOrigins := os.Getenv("ALLOWED_ORIGINS"); envOrigins != "" {
 				for _, o := range strings.Split(envOrigins, ",") {
-					if strings.TrimRight(strings.ToLower(strings.TrimSpace(o)), "/") == cleanOrigin {
+					allowed := strings.TrimRight(strings.ToLower(strings.TrimSpace(o)), "/")
+					if allowed != "" && allowed == cleanOrigin {
 						return true
 					}
 				}
 			}
-			// 5. Default izinkan origin yang sah
-			return true
+
+			// 4. Localhost & IP lokal hanya diizinkan pada mode non-production
+			if !isProd {
+				if strings.HasPrefix(cleanOrigin, "http://localhost:") ||
+					strings.HasPrefix(cleanOrigin, "http://127.0.0.1:") ||
+					strings.HasPrefix(cleanOrigin, "https://localhost:") ||
+					strings.HasPrefix(cleanOrigin, "https://127.0.0.1:") ||
+					cleanOrigin == "http://localhost" || cleanOrigin == "http://127.0.0.1" {
+					return true
+				}
+			}
+
+			// 5. Fail-Closed: tolak semua origin lain yang tidak terdaftar
+			return false
 		},
 		AllowCredentials: true,
 		AllowMethods:     "GET,POST,PUT,DELETE,PATCH,OPTIONS,HEAD",
-		AllowHeaders:     "Origin, Content-Type, Accept, Authorization, X-Requested-With, X-User-Role, X-User-Location, X-User-ID, X-User-Name, Cache-Control, Pragma, If-Modified-Since, Range",
-		ExposeHeaders:    "X-Renewed-Token, Content-Disposition, Content-Length, Content-Range",
+		AllowHeaders:     "Origin, Content-Type, Accept, Authorization, X-Requested-With, Cache-Control, Pragma, If-Modified-Since, Range",
+		ExposeHeaders:    "X-Renewed-Token, Content-Disposition, Content-Length, Content-Range, X-Upload-Queue-Waited, X-Upload-Queue-Wait-Ms",
 		MaxAge:           86400,
 	}))
 
@@ -133,10 +148,28 @@ func main() {
 		},
 	}))
 
+	// 5b. Rate Limiter Ketat Khusus Login (mencegah credential stuffing / username spraying per IP)
+	app.Use("/api/auth/login", limiter.New(limiter.Config{
+		Max:        15, // Maksimal 15 percobaan login per menit per IP
+		Expiration: 1 * time.Minute,
+		KeyGenerator: func(c *fiber.Ctx) string {
+			return "login:" + c.IP()
+		},
+		LimitReached: func(c *fiber.Ctx) error {
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+				"error": "Terlalu banyak percobaan login dari IP Anda. Silakan coba lagi dalam 1 menit.",
+				"code":  "LOGIN_RATE_LIMIT_EXCEEDED",
+			})
+		},
+	}))
+
 	// 6. Rolling Session Middleware (Otomatis Perpanjang Token 9 Jam saat User Berinteraksi setelah 5 Jam)
 	app.Use(http.RollingSessionMiddleware(authService))
 
-	app.Get("/swagger/*", swagger.HandlerDefault)
+	// Swagger hanya aktif di lingkungan non-production agar peta API tidak terbuka ke publik
+	if !service.IsProductionEnv() {
+		app.Get("/swagger/*", swagger.HandlerDefault)
+	}
 
 	// Static route untuk file upload lokal (fallback jika MinIO belum diset)
 	app.Static("/uploads", "./uploads")
@@ -163,6 +196,54 @@ func main() {
 		})
 	})
 
+	// 7. Global JWT Authentication untuk seluruh rute /api/* (kecuali login, logout, presence/leave & OPTIONS)
+	app.Use("/api", http.RequireAPIAuthMiddleware(authService))
+
+	// 8. Server-Side RBAC Guards untuk modul sensitif (selaras dengan ROLE_PERMISSIONS frontend)
+	app.Use("/api/stock-opnames", http.RequireRoles(authService, "superadmin"))
+	app.Use("/api/accounting", http.RequireRoles(authService, "superadmin", "admin", "akuntan"))
+	app.Delete("/api/accounting/*", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Use("/api/analytics", http.RequireRoles(authService, "superadmin", "admin", "akuntan"))
+	app.Get("/api/presence/online", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Get("/api/presence/summary", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Get("/api/presence/live", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Use("/api/purchases", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "akuntan"))
+	app.Delete("/api/purchases/*", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/products", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
+	// Edit langsung hanya untuk Admin & Super Admin; role bawah wajib lewat POST /api/products/:id/edit-requests
+	app.Put("/api/products/:id", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Delete("/api/products/:id", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/products/edit-requests/:reqId/approve", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/products/edit-requests/:reqId/reject", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/products/:id/images", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
+	app.Delete("/api/products/images/:imageId", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
+	app.Post("/api/suppliers", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
+	app.Put("/api/suppliers/:id", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
+	app.Delete("/api/suppliers/:id", http.RequireRoles(authService, "superadmin", "admin"))
+	// Inbox Persetujuan Hapus Penjualan & Retur:
+	// - Kasir / Super-Kasir / Super-Subkasir bisa mengajukan hapus penjualan & retur (masuk Inbox Pending)
+	// - Admin & Super Admin langsung auto-approve serta berwenang menyetujui / menolak pengajuan
+	app.Get("/api/approvals/summary", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir", "akuntan"))
+	app.Get("/api/sales/delete-requests", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir", "akuntan"))
+	app.Post("/api/sales/delete-requests", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Post("/api/sales/delete-requests/:reqId/approve", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/sales/delete-requests/:reqId/reject", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/sales/delete-requests/:reqId/cancel", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Delete("/api/sales/*", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Post("/api/retur", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Post("/api/retur/direct", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Post("/api/retur/:id/approve", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/retur/:id/reject", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/retur/:id/cancel", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Put("/api/retur/:id/batal", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Put("/api/retur/:id/*", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir"))
+	app.Post("/api/attendance", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Put("/api/attendance/:id", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Delete("/api/attendance/:id", http.RequireRoles(authService, "superadmin", "admin"))
+
+	// Status antrean semaphore upload foto (ringan, tanpa query DB, untuk UX loading antrean di frontend)
+	app.Get("/api/uploads/status", http.UploadQueueStatusHandler)
+
 	// --- Registrasi Routes Bisnis ---
 	trxHandler.RegisterRoutes(app)
 	masterHandler.RegisterRoutes(app)
@@ -178,8 +259,10 @@ func main() {
 	opnameHandler.RegisterRoutes(app)
 	presenceHandler.RegisterRoutes(app)
 
-	// Layani frontend static files langsung dari port backend
-	app.Static("/", "../langgeng-frontend-main")
+	// Layani frontend static files hanya pada pengembangan lokal (production di-host di Vercel)
+	if !service.IsProductionEnv() {
+		app.Static("/", "../langgeng-frontend-main")
+	}
 
 	port := os.Getenv("PORT")
 	if port == "" {
