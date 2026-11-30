@@ -68,7 +68,7 @@ func (s *ExpenseService) CreateExpense(expense *domain.Expense) error {
 	})
 }
 
-func (s *ExpenseService) GetAll(page, limit int, search, location, shiftStr, shiftStatus string) ([]domain.Expense, int64, error) {
+func (s *ExpenseService) GetAll(page, limit int, search, location, shiftStr, shiftStatus, startDate, endDate string) ([]domain.Expense, int64, error) {
 	var expenses []domain.Expense
 	var total int64
 	offset := (page - 1) * limit
@@ -86,6 +86,26 @@ func (s *ExpenseService) GetAll(page, limit int, search, location, shiftStr, shi
 			query = query.Where("location = 'Toko Utama' OR location = 'Pusat' OR location = '' OR location IS NULL")
 		} else {
 			query = query.Where("location = ?", location)
+		}
+	}
+
+	// Filter rentang tanggal pengeluaran (WITA / Asia/Makassar, inklusif start_date s/d end_date)
+	startDate = strings.TrimSpace(startDate)
+	endDate = strings.TrimSpace(endDate)
+	if startDate != "" || endDate != "" {
+		witaLoc, errLoc := time.LoadLocation("Asia/Makassar")
+		if errLoc != nil {
+			witaLoc = time.FixedZone("WITA", 8*3600)
+		}
+		if startDate != "" {
+			if parsedStart, err := time.ParseInLocation("2006-01-02", startDate, witaLoc); err == nil {
+				query = query.Where("tanggal >= ?", parsedStart)
+			}
+		}
+		if endDate != "" {
+			if parsedEnd, err := time.ParseInLocation("2006-01-02", endDate, witaLoc); err == nil {
+				query = query.Where("tanggal < ?", parsedEnd.AddDate(0, 0, 1))
+			}
 		}
 	}
 

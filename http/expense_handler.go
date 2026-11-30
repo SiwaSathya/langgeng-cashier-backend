@@ -136,12 +136,19 @@ func (h *ExpenseHandler) GetAll(c *fiber.Ctx) error {
 	location := strings.TrimSpace(c.Query("location", ""))
 	shift := c.Query("shift", "")
 	shiftStatus := c.Query("shift_status", "")
+	startDate := strings.TrimSpace(c.Query("start_date", ""))
+	endDate := strings.TrimSpace(c.Query("end_date", ""))
 
-	// Otorisasi filter lokasi berbasis JWT:
+	// Otorisasi filter lokasi & rentang tanggal berbasis JWT:
 	// - Superadmin, Admin, dan Akuntan bebas melihat pengeluaran semua toko (Ketiganya) atau salah satu dari 3 toko.
 	// - Role cabang non-pusat tetap dibatasi pada lokasi cabangnya sendiri.
+	// - Filter rentang tanggal berlaku untuk semua role KECUALI kasir.
 	if roleVal := c.Locals("user_role"); roleVal != nil {
 		actorRole := NormalizeUserRole(fmt.Sprintf("%v", roleVal))
+		if actorRole == "kasir" {
+			startDate = ""
+			endDate = ""
+		}
 		if actorRole != "superadmin" && actorRole != "admin" && actorRole != "akuntan" {
 			if locVal := c.Locals("user_location"); locVal != nil {
 				actorLoc := NormalizeStoreLocation(fmt.Sprintf("%v", locVal))
@@ -152,7 +159,7 @@ func (h *ExpenseHandler) GetAll(c *fiber.Ctx) error {
 		}
 	}
 
-	expenses, total, err := h.Service.GetAll(page, limit, search, location, shift, shiftStatus)
+	expenses, total, err := h.Service.GetAll(page, limit, search, location, shift, shiftStatus, startDate, endDate)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"status": "error", "message": err.Error()})
 	}
