@@ -825,7 +825,7 @@ func (s *AccountingService) AutoPostSalesJournal(tx *gorm.DB, invoice string, pa
 	_ = tx.Create(&entry).Error
 }
 
-func (s *AccountingService) AutoPostExpenseJournal(tx *gorm.DB, nota, deskripsi, kategori, location string, total float64, date time.Time) error {
+func (s *AccountingService) AutoPostExpenseJournal(tx *gorm.DB, nota, deskripsi, kategori, location string, total float64, date time.Time, expenseID ...uint) error {
 	if tx == nil {
 		tx = s.DB
 	}
@@ -901,7 +901,12 @@ func (s *AccountingService) AutoPostExpenseJournal(tx *gorm.DB, nota, deskripsi,
 	}
 
 	uuidPart := strings.ReplaceAll(uuid.New().String(), "-", "")[:8]
-	entryNumber := fmt.Sprintf("JV-EXP-%s-%s", date.Format("20060102"), strings.ToUpper(uuidPart))
+	var entryNumber string
+	if len(expenseID) > 0 && expenseID[0] > 0 {
+		entryNumber = fmt.Sprintf("JV-EXP-ID%d-%s-%s", expenseID[0], date.Format("20060102"), strings.ToUpper(uuidPart))
+	} else {
+		entryNumber = fmt.Sprintf("JV-EXP-%s-%s", date.Format("20060102"), strings.ToUpper(uuidPart))
+	}
 
 	desc := strings.TrimSpace(deskripsi)
 	if desc == "" {
@@ -990,7 +995,9 @@ func (s *AccountingService) AutoPostPurchaseJournal(tx *gorm.DB, nota string, to
 	_ = tx.Create(&entry).Error
 }
 
-// SyncMissingExpenseJournals memeriksa tabel expenses dan membuat jurnal buku harian bagi yang belum tercatat
+// SyncMissingExpenseJournals memeriksa tabel expenses dan membuat jurnal buku harian bagi yang belum tercatat.
+// Menggunakan identitas unik exp.ID (JV-EXP-ID<id>-...) agar pengeluaran dengan nota "-", angka pendek,
+// atau nomor nota berulang tidak pernah salah terlewati oleh jurnal penjualan/pembelian.
 func (s *AccountingService) SyncMissingExpenseJournals(optionalTx ...*gorm.DB) (int, error) {
 	db := s.DB
 	if len(optionalTx) > 0 && optionalTx[0] != nil {
@@ -998,29 +1005,48 @@ func (s *AccountingService) SyncMissingExpenseJournals(optionalTx ...*gorm.DB) (
 	}
 
 	var expenses []domain.Expense
-	if err := db.Find(&expenses).Error; err != nil {
+	if err := db.Order("tanggal asc, id asc").Find(&expenses).Error; err != nil {
 		return 0, err
 	}
 
 	syncedCount := 0
 	for _, exp := range expenses {
+		if exp.Total <= 0 {
+			continue
+		}
+
 		cleanNota := strings.TrimSpace(exp.Nota)
 		if cleanNota == "" {
 			cleanNota = fmt.Sprintf("EXP-%d", exp.ID)
 		}
+		loc := strings.TrimSpace(exp.Location)
+		if loc == "" {
+			loc = "Toko Utama"
+		}
+		desc := strings.TrimSpace(exp.Deskripsi)
+		if desc == "" {
+			desc = strings.TrimSpace(exp.Kategori)
+		}
+		expectedJournalDesc := fmt.Sprintf("BIAYA OPERASIONAL: %s", desc)
 
+		// 1. Cek berdasarkan ID unik pengeluaran (paling akurat)
 		var count int64
-		db.Model(&domain.JournalEntry{}).Where("reference = ? OR entry_number LIKE ?", cleanNota, "%"+cleanNota+"%").Count(&count)
-		if count == 0 && exp.Total > 0 {
+		idPrefix := fmt.Sprintf("JV-EXP-ID%d-%%", exp.ID)
+		db.Model(&domain.JournalEntry{}).Where("entry_number LIKE ?", idPrefix).Count(&count)
+
+		// 2. Fallback cek jurnal legacy JV-EXP- (tanpa ID tag) — khusus jurnal pengeluaran saja, tidak pernah cocok ke JV-SALES/JV-BUY
+		if count == 0 {
+			db.Model(&domain.JournalEntry{}).
+				Where("entry_number LIKE 'JV-EXP-%' AND entry_number NOT LIKE 'JV-EXP-ID%' AND reference = ? AND description = ? AND location = ?", cleanNota, expectedJournalDesc, loc).
+				Count(&count)
+		}
+
+		if count == 0 {
 			tgl := exp.Tanggal
 			if tgl.IsZero() {
 				tgl = exp.CreatedAt
 			}
-			loc := exp.Location
-			if loc == "" {
-				loc = "Toko Utama"
-			}
-			err := s.AutoPostExpenseJournal(db, cleanNota, exp.Deskripsi, exp.Kategori, loc, exp.Total, tgl)
+			err := s.AutoPostExpenseJournal(db, cleanNota, exp.Deskripsi, exp.Kategori, loc, exp.Total, tgl, exp.ID)
 			if err == nil {
 				syncedCount++
 			}
@@ -1539,7 +1565,7 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 		for _, nota := range purOrder {
 			d := purMap[nota]
 			var count int64
-			trx.Model(&domain.JournalEntry{}).Where("reference = ? OR entry_number LIKE ?", d.Nota, "%"+d.Nota+"%").Count(&count)
+			trx.Model(&domain.JournalEntry{}).Where("entry_number LIKE 'JV-BUY-%' AND reference = ?", d.Nota).Count(&count)
 			if count == 0 && d.Total > 0 {
 				s.AutoPostPurchaseJournal(trx, d.Nota, d.Total, d.Tanggal, d.Location)
 				summary.PurchasesSynced++
@@ -1547,10 +1573,33 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 			}
 		}
 
-		// 5. Sinkronisasi Pengeluaran (Expenses)
-		expSynced, err := s.SyncMissingExpenseJournals(trx)
-		if err != nil {
-			return fmt.Errorf("gagal menyinkronkan pengeluaran: %w", err)
+		// 5. Sinkronisasi Pengeluaran (Expenses) — karena jurnal baru dibersihkan total,
+		// setiap baris pengeluaran aktif (Total > 0) wajib dibuatkan 1 jurnal unik berbasis exp.ID.
+		var allExpenses []domain.Expense
+		if err := trx.Order("tanggal asc, id asc").Find(&allExpenses).Error; err != nil {
+			return fmt.Errorf("gagal mengambil data pengeluaran: %w", err)
+		}
+		expSynced := 0
+		for _, exp := range allExpenses {
+			if exp.Total <= 0 {
+				continue
+			}
+			cleanNota := strings.TrimSpace(exp.Nota)
+			if cleanNota == "" {
+				cleanNota = fmt.Sprintf("EXP-%d", exp.ID)
+			}
+			tgl := exp.Tanggal
+			if tgl.IsZero() {
+				tgl = exp.CreatedAt
+			}
+			loc := strings.TrimSpace(exp.Location)
+			if loc == "" {
+				loc = "Toko Utama"
+			}
+			if err := s.AutoPostExpenseJournal(trx, cleanNota, exp.Deskripsi, exp.Kategori, loc, exp.Total, tgl, exp.ID); err != nil {
+				return fmt.Errorf("gagal membuat jurnal pengeluaran ID %d (%s): %w", exp.ID, cleanNota, err)
+			}
+			expSynced++
 		}
 		summary.ExpensesSynced = expSynced
 		summary.TotalNewJournals += expSynced

@@ -234,3 +234,117 @@ func TestEnsureStandardAccountsWithSoftDeleted(t *testing.T) {
 		}
 	}
 }
+
+
+func TestSyncAllAccountingExpensesWithHyphenShortAndDuplicateNota(t *testing.T) {
+	setupFeatureTestDB(t)
+	database := db.Postgres.DB
+	accountingSvc := service.NewAccountingService(database)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tag := "EXP-HYPHEN-BUG-" + suffix
+
+	var user domain.User
+	if err := database.First(&user).Error; err != nil {
+		user = domain.User{ID: "U-EXP-SYNC-" + suffix, Name: "Tester", Username: "u_exp_" + suffix, Password: "x", Role: "superadmin", Location: "Toko Utama"}
+		if err := database.Create(&user).Error; err != nil {
+			t.Fatalf("gagal buat user: %v", err)
+		}
+		t.Cleanup(func() { database.Unscoped().Delete(&user) })
+	}
+
+	var product domain.Product
+	if err := database.First(&product).Error; err != nil {
+		t.Skip("Tidak ada produk di DB uji")
+	}
+
+	// Buat 1 sales supaya JV-SALES-... ada di journal_entries sebelum Step 5 (seperti kondisi production)
+	sale := domain.Sales{
+		Invoice:       "PJL-SYNC-BUG-" + suffix,
+		ProductID:     product.ID,
+		UserID:        user.ID,
+		MemberName:    tag,
+		Qty:           1,
+		HJual:         100000,
+		TotalNetto:    100000,
+		AmountPaid:    100000,
+		PaymentMethod: "Tunai",
+		Status:        "Lunas",
+		Location:      "Toko Utama",
+	}
+	if err := database.Create(&sale).Error; err != nil {
+		t.Fatalf("gagal buat sales uji: %v", err)
+	}
+
+	// Buat 4 pengeluaran yang sebelumnya SELALU hilang/terlewati saat sync-all:
+	// 1. Nota "-" (dulu cocok LIKE '%-%' ke JV-SALES-...)
+	// 2. Nota "1" (dulu cocok LIKE '%1%' ke JV-SALES-...1...)
+	// 3 & 4. Dua pengeluaran berbeda yang sama-sama pakai nota "EXP-001"
+	cases := []struct {
+		nota string
+		desc string
+		loc  string
+		tot  float64
+	}{
+		{"-", tag + " Bensin Nota Strip", "Toko Utama", 35000},
+		{"1", tag + " Makan Nota Angka Pendek", "Toko Sudirman", 45000},
+		{"EXP-001", tag + " Listrik Nota Duplikat A", "Toko Paye", 120000},
+		{"EXP-001", tag + " Internet Nota Duplikat B", "Toko Utama", 80000},
+	}
+
+	var createdExps []domain.Expense
+	for _, tc := range cases {
+		e := domain.Expense{
+			Nota:      tc.nota,
+			Kategori:  "Operasional",
+			Deskripsi: tc.desc,
+			Total:     tc.tot,
+			Tanggal:   time.Now(),
+			UserID:    user.ID,
+			Location:  tc.loc,
+		}
+		if err := database.Create(&e).Error; err != nil {
+			t.Fatalf("gagal buat expense uji (%s): %v", tc.desc, err)
+		}
+		createdExps = append(createdExps, e)
+	}
+
+	t.Cleanup(func() {
+		for _, e := range createdExps {
+			database.Unscoped().Where("entry_number LIKE ?", fmt.Sprintf("JV-EXP-ID%d-%%", e.ID)).Delete(&domain.JournalEntry{})
+			database.Unscoped().Delete(&e)
+		}
+		database.Unscoped().Where("reference = ?", sale.Invoice).Delete(&domain.JournalEntry{})
+		database.Unscoped().Delete(&sale)
+	})
+
+	// 1. Jalankan SyncAllAccounting
+	if _, err := accountingSvc.SyncAllAccounting(database); err != nil {
+		t.Fatalf("SyncAllAccounting gagal: %v", err)
+	}
+
+	// Pastikan KEEMPAT pengeluaran semua memiliki tepat 1 jurnal pengeluaran (tidak ada yang hilang!)
+	for _, e := range createdExps {
+		var cnt int64
+		database.Model(&domain.JournalEntry{}).
+			Where("entry_number LIKE ?", fmt.Sprintf("JV-EXP-ID%d-%%", e.ID)).
+			Count(&cnt)
+		if cnt != 1 {
+			t.Fatalf("pengeluaran ID=%d nota=%q (%s) harus punya tepat 1 jurnal setelah sync-all, got %d", e.ID, e.Nota, e.Deskripsi, cnt)
+		}
+	}
+
+	// 2. Jalankan SyncMissingExpenseJournals ulang -> harus idempoten (0 duplikat baru untuk 4 expense tadi)
+	if _, err := accountingSvc.SyncMissingExpenseJournals(database); err != nil {
+		t.Fatalf("SyncMissingExpenseJournals gagal: %v", err)
+	}
+	for _, e := range createdExps {
+		var cnt int64
+		database.Model(&domain.JournalEntry{}).
+			Where("entry_number LIKE ?", fmt.Sprintf("JV-EXP-ID%d-%%", e.ID)).
+			Count(&cnt)
+		if cnt != 1 {
+			t.Fatalf("pengeluaran ID=%d terduplikasi setelah SyncMissingExpenseJournals, got %d", e.ID, cnt)
+		}
+	}
+}

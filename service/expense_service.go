@@ -62,7 +62,7 @@ func (s *ExpenseService) CreateExpense(expense *domain.Expense) error {
 			return err
 		}
 		if s.AccountingSvc != nil {
-			return s.AccountingSvc.AutoPostExpenseJournal(tx, expense.Nota, expense.Deskripsi, expense.Kategori, expense.Location, expense.Total, expense.Tanggal)
+			return s.AccountingSvc.AutoPostExpenseJournal(tx, expense.Nota, expense.Deskripsi, expense.Kategori, expense.Location, expense.Total, expense.Tanggal, expense.ID)
 		}
 		return nil
 	})
@@ -148,14 +148,15 @@ func (s *ExpenseService) UpdateExpense(id string, input *domain.Expense) error {
 
 		tx.First(&expense, "id = ?", id)
 		if s.AccountingSvc != nil {
-			if oldNota != "" {
-				var oldEntries []domain.JournalEntry
-				tx.Where("reference = ? AND entry_number LIKE 'JV-EXP-%'", oldNota).Find(&oldEntries)
-				for _, e := range oldEntries {
-					tx.Select("Items").Delete(&e)
-				}
+			var oldEntries []domain.JournalEntry
+			tx.Where("entry_number LIKE ?", fmt.Sprintf("JV-EXP-ID%d-%%", expense.ID)).Find(&oldEntries)
+			if len(oldEntries) == 0 && oldNota != "" {
+				tx.Where("reference = ? AND entry_number LIKE 'JV-EXP-%' AND entry_number NOT LIKE 'JV-EXP-ID%'", oldNota).Find(&oldEntries)
 			}
-			return s.AccountingSvc.AutoPostExpenseJournal(tx, expense.Nota, expense.Deskripsi, expense.Kategori, expense.Location, expense.Total, expense.Tanggal)
+			for _, e := range oldEntries {
+				tx.Select("Items").Delete(&e)
+			}
+			return s.AccountingSvc.AutoPostExpenseJournal(tx, expense.Nota, expense.Deskripsi, expense.Kategori, expense.Location, expense.Total, expense.Tanggal, expense.ID)
 		}
 		return nil
 	})
@@ -167,12 +168,13 @@ func (s *ExpenseService) DeleteExpense(id string) error {
 		if err := tx.First(&expense, "id = ?", id).Error; err != nil {
 			return err
 		}
-		if expense.Nota != "" {
-			var entries []domain.JournalEntry
-			tx.Where("reference = ? AND entry_number LIKE 'JV-EXP-%'", expense.Nota).Find(&entries)
-			for _, e := range entries {
-				tx.Select("Items").Delete(&e)
-			}
+		var entries []domain.JournalEntry
+		tx.Where("entry_number LIKE ?", fmt.Sprintf("JV-EXP-ID%d-%%", expense.ID)).Find(&entries)
+		if len(entries) == 0 && expense.Nota != "" {
+			tx.Where("reference = ? AND entry_number LIKE 'JV-EXP-%' AND entry_number NOT LIKE 'JV-EXP-ID%'", expense.Nota).Find(&entries)
+		}
+		for _, e := range entries {
+			tx.Select("Items").Delete(&e)
 		}
 		return tx.Delete(&expense).Error
 	})

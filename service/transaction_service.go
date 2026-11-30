@@ -306,7 +306,7 @@ func (s *TransactionService) CreateExpenditure(nota, kode, nama string, qty, har
 			return err
 		}
 		if s.AccountingSvc != nil {
-			s.AccountingSvc.AutoPostExpenseJournal(tx, nota, nama, "", expense.Location, total, time.Now())
+			s.AccountingSvc.AutoPostExpenseJournal(tx, nota, nama, "", expense.Location, total, time.Now(), expense.ID)
 		}
 		return nil
 	})
