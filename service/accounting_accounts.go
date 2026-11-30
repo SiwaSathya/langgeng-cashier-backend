@@ -107,6 +107,8 @@ func (s *AccountingService) resolveCashOrBankAccount(tx *gorm.DB, paymentMethod 
 
 	methodUpper := strings.ToUpper(strings.TrimSpace(paymentMethod))
 
+	isEDC := strings.Contains(methodUpper, "EDC")
+
 	preferredCode := "1101"
 	canonicalName := "KAS"
 	fuzzyKeyword := ""
@@ -114,7 +116,7 @@ func (s *AccountingService) resolveCashOrBankAccount(tx *gorm.DB, paymentMethod 
 
 	switch {
 	case strings.Contains(methodUpper, "MANDIRI"):
-		preferredCode = "1106"
+		preferredCode = "1107"
 		canonicalName = "MANDIRI"
 		fuzzyKeyword = "mandiri"
 		desc = "Rekening Bank Mandiri (Transfer & EDC Mandiri)"
@@ -123,26 +125,30 @@ func (s *AccountingService) resolveCashOrBankAccount(tx *gorm.DB, paymentMethod 
 		canonicalName = "BCA"
 		fuzzyKeyword = "bca"
 		desc = "Rekening Bank BCA"
-	case strings.Contains(methodUpper, "BRI 4560"):
+	case strings.Contains(methodUpper, "BRI 4560") || (strings.Contains(methodUpper, "BRI") && isEDC):
+		// Pembayaran EDC BRI masuk ke akun BRI 4560
 		preferredCode = "1103"
 		canonicalName = "BRI 4560"
 		fuzzyKeyword = "bri 4560"
-		desc = "Rekening Bank BRI 4560"
-	case strings.Contains(methodUpper, "BRI"):
+		desc = "Rekening Bank BRI 4560 (EDC BRI)"
+	case strings.Contains(methodUpper, "BRI 5563") || strings.Contains(methodUpper, "BRI"):
+		// Pembayaran Transfer BRI masuk ke akun BRI 5563
 		preferredCode = "1104"
 		canonicalName = "BRI 5563"
-		fuzzyKeyword = "bri"
-		desc = "Rekening Bank BRI 5563"
-	case strings.Contains(methodUpper, "BNI 9442"):
+		fuzzyKeyword = "bri 5563"
+		desc = "Rekening Bank BRI 5563 (Transfer BRI)"
+	case strings.Contains(methodUpper, "BNI 3815") || (strings.Contains(methodUpper, "BNI") && isEDC):
+		// Pembayaran EDC BNI masuk ke akun BNI 3815
+		preferredCode = "1105"
+		canonicalName = "BNI 3815"
+		fuzzyKeyword = "bni 3815"
+		desc = "Rekening Bank BNI 3815 (EDC BNI)"
+	case strings.Contains(methodUpper, "BNI 9442") || strings.Contains(methodUpper, "BNI"):
+		// Pembayaran Transfer BNI masuk ke akun BNI 9442
 		preferredCode = "1106"
 		canonicalName = "BNI 9442"
 		fuzzyKeyword = "bni 9442"
-		desc = "Rekening Bank BNI 9442"
-	case strings.Contains(methodUpper, "BNI"):
-		preferredCode = "1105"
-		canonicalName = "BNI 3815"
-		fuzzyKeyword = "bni"
-		desc = "Rekening Bank BNI 3815"
+		desc = "Rekening Bank BNI 9442 (Transfer BNI)"
 	}
 
 	// 1. Cari exact active match berdasarkan nama kanonis
@@ -412,6 +418,7 @@ func (s *AccountingService) AutoPostPelunasanJournal(
 			Description: fmt.Sprintf("PELUNASAN NOTA %s (%s)", invoice, fallbackMethod),
 			Reference:   invoice,
 			Location:    loc,
+			IsManual:    false,
 			Items:       items,
 		}
 		_ = tx.Create(&pelEntry).Error

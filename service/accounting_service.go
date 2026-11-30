@@ -198,6 +198,7 @@ func (s *AccountingService) CreateJournalEntry(req domain.CreateJournalRequest) 
 		Description: req.Description,
 		Reference:   req.Reference,
 		Location:    location,
+		IsManual:    true,
 		Items:       journalItems,
 	}
 
@@ -343,6 +344,11 @@ func (s *AccountingService) GetAllJournalEntries(f domain.JournalFilter) ([]doma
 		query = query.Where("is_checked = true")
 	} else if strings.EqualFold(f.Status, "unchecked") {
 		query = query.Where("is_checked = false")
+	}
+	if strings.EqualFold(f.Source, "manual") {
+		query = query.Where("is_manual = true")
+	} else if strings.EqualFold(f.Source, "auto") {
+		query = query.Where("is_manual = false")
 	}
 
 	if err := query.Count(&total).Error; err != nil {
@@ -925,6 +931,11 @@ func (s *AccountingService) GetAllPiutang(f domain.PiutangFilter) ([]domain.Piut
 	if f.Status != "" {
 		query = query.Where("LOWER(status) = ?", strings.ToLower(f.Status))
 	}
+	if strings.EqualFold(f.Source, "manual") {
+		query = query.Where("is_manual = true")
+	} else if strings.EqualFold(f.Source, "auto") {
+		query = query.Where("is_manual = false")
+	}
 	if f.Search != "" {
 		pat := "%" + strings.ToLower(f.Search) + "%"
 		query = query.Where("LOWER(customer_name) LIKE ? OR LOWER(sales_invoice) LIKE ? OR LOWER(keterangan) LIKE ? OR customer_phone LIKE ?", pat, pat, pat, pat)
@@ -991,6 +1002,7 @@ func (s *AccountingService) CreatePiutang(req domain.PiutangDagangRequest) (*dom
 		SaldoAkhir:    saldoAkhir,
 		Keterangan:    req.Keterangan,
 		Status:        status,
+		IsManual:      true,
 	}
 
 	if err := s.DB.Create(&piutang).Error; err != nil {
@@ -1120,12 +1132,13 @@ func (s *AccountingService) EnsureStandardAccounts(tx *gorm.DB) (int, error) {
 	standardAccounts := []domain.Account{
 		{Code: "1101", Name: "KAS", Type: "ASSET", NormalPosition: "DEBET", Description: "Kas Tunai Toko"},
 		{Code: "1102", Name: "BCA", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BCA"},
-		{Code: "1103", Name: "BRI 4560", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BRI 4560"},
-		{Code: "1104", Name: "BRI 5563", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BRI 5563"},
-		{Code: "1105", Name: "BNI 3815", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BNI 3815"},
-		{Code: "1106", Name: "MANDIRI", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank Mandiri (Transfer & EDC Mandiri)"},
-		{Code: "1107", Name: "PIUTANG DAGANG", Type: "ASSET", NormalPosition: "DEBET", Description: "Piutang Usaha Pelanggan"},
+		{Code: "1103", Name: "BRI 4560", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BRI 4560 (EDC BRI)"},
+		{Code: "1104", Name: "BRI 5563", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BRI 5563 (Transfer BRI)"},
+		{Code: "1105", Name: "BNI 3815", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BNI 3815 (EDC BNI)"},
+		{Code: "1106", Name: "BNI 9442", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BNI 9442 (Transfer BNI)"},
+		{Code: "1107", Name: "MANDIRI", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank Mandiri (Transfer & EDC Mandiri)"},
 		{Code: "1108", Name: "PERSEDIAAN BARANG DAGANG", Type: "ASSET", NormalPosition: "DEBET", Description: "Persediaan Stok Produk"},
+		{Code: "1109", Name: "PIUTANG DAGANG", Type: "ASSET", NormalPosition: "DEBET", Description: "Piutang Usaha Pelanggan"},
 		{Code: "2101", Name: "UTANG DAGANG", Type: "LIABILITY", NormalPosition: "KREDIT", Description: "Utang Pembelian Barang ke Supplier"},
 		{Code: "2102", Name: "PPN KELUARAN", Type: "LIABILITY", NormalPosition: "KREDIT", Description: "Pajak Pertambahan Nilai Keluaran 11%"},
 		{Code: "3101", Name: "MODAL PEMILIK", Type: "EQUITY", NormalPosition: "KREDIT", Description: "Modal Pemilik Usaha"},
@@ -1171,27 +1184,42 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 	summary := &domain.SyncAccountingSummary{}
 
 	err := tx.Transaction(func(trx *gorm.DB) error {
-		// 1. Hapus seluruh data transaksi akuntansi lama (items, entries, piutang) agar sinkronisasi bersih dari awal
-		var countItems int64
-		trx.Model(&domain.JournalItem{}).Unscoped().Count(&countItems)
-		if err := trx.Session(&gorm.Session{AllowGlobalUpdate: true}).Unscoped().Where("1 = 1").Delete(&domain.JournalItem{}).Error; err != nil {
-			return fmt.Errorf("gagal membersihkan rincian jurnal lama: %w", err)
-		}
-		summary.DeletedItems = int(countItems)
+		// 1. Hapus HANYA data akuntansi otomatis (is_manual = false) agar seluruh input manual akuntan
+		//    (is_manual = true) tetap aman dan tidak tersentuh saat sinkronisasi.
+		var preservedJournals int64
+		trx.Model(&domain.JournalEntry{}).Where("is_manual = ?", true).Count(&preservedJournals)
+		summary.PreservedManualJournals = int(preservedJournals)
 
-		var countJournals int64
-		trx.Model(&domain.JournalEntry{}).Unscoped().Count(&countJournals)
-		if err := trx.Session(&gorm.Session{AllowGlobalUpdate: true}).Unscoped().Where("1 = 1").Delete(&domain.JournalEntry{}).Error; err != nil {
-			return fmt.Errorf("gagal membersihkan buku harian jurnal lama: %w", err)
+		var preservedPiutang int64
+		trx.Model(&domain.PiutangDagang{}).Where("is_manual = ?", true).Count(&preservedPiutang)
+		summary.PreservedManualPiutang = int(preservedPiutang)
+
+		var autoEntryIDs []uint
+		if err := trx.Unscoped().Model(&domain.JournalEntry{}).Where("is_manual = ?", false).Pluck("id", &autoEntryIDs).Error; err != nil {
+			return fmt.Errorf("gagal mengambil daftar jurnal otomatis lama: %w", err)
 		}
-		summary.DeletedJournals = int(countJournals)
+		if len(autoEntryIDs) > 0 {
+			var countItems int64
+			trx.Unscoped().Model(&domain.JournalItem{}).Where("journal_entry_id IN ?", autoEntryIDs).Count(&countItems)
+			if err := trx.Unscoped().Where("journal_entry_id IN ?", autoEntryIDs).Delete(&domain.JournalItem{}).Error; err != nil {
+				return fmt.Errorf("gagal membersihkan rincian jurnal otomatis lama: %w", err)
+			}
+			summary.DeletedItems = int(countItems)
+
+			if err := trx.Unscoped().Where("id IN ?", autoEntryIDs).Delete(&domain.JournalEntry{}).Error; err != nil {
+				return fmt.Errorf("gagal membersihkan buku harian jurnal otomatis lama: %w", err)
+			}
+			summary.DeletedJournals = len(autoEntryIDs)
+		}
 
 		var countPiutang int64
-		trx.Model(&domain.PiutangDagang{}).Unscoped().Count(&countPiutang)
-		if err := trx.Session(&gorm.Session{AllowGlobalUpdate: true}).Unscoped().Where("1 = 1").Delete(&domain.PiutangDagang{}).Error; err != nil {
-			return fmt.Errorf("gagal membersihkan piutang dagang lama: %w", err)
+		trx.Unscoped().Model(&domain.PiutangDagang{}).Where("is_manual = ?", false).Count(&countPiutang)
+		if countPiutang > 0 {
+			if err := trx.Unscoped().Where("is_manual = ?", false).Delete(&domain.PiutangDagang{}).Error; err != nil {
+				return fmt.Errorf("gagal membersihkan piutang dagang otomatis lama: %w", err)
+			}
+			summary.DeletedPiutang = int(countPiutang)
 		}
-		summary.DeletedPiutang = int(countPiutang)
 
 		// 2. Akun Standar
 		accCreated, err := s.EnsureStandardAccounts(trx)
@@ -1295,7 +1323,7 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 			entryNumber := fmt.Sprintf("JV-SALES-%s", d.Invoice)
 
 			var count int64
-			trx.Model(&domain.JournalEntry{}).Where("entry_number = ? OR reference = ?", entryNumber, d.Invoice).Count(&count)
+			trx.Model(&domain.JournalEntry{}).Where("is_manual = false AND entry_number = ?", entryNumber).Count(&count)
 			if count == 0 && d.TotalNetto > 0 {
 				isCredit := d.IsDp || d.IsBon
 				s.AutoPostSalesJournal(trx, d.Invoice, d.PaymentMethod, d.TotalNetto, d.AmountPaid, isCredit, d.CreatedAt, d.Location)
@@ -1307,7 +1335,7 @@ func (s *AccountingService) SyncAllAccounting(tx *gorm.DB) (*domain.SyncAccounti
 			isPiutang := d.IsDp || d.IsBon || (d.AmountPaid < d.TotalNetto)
 			if isPiutang {
 				var pCount int64
-				trx.Model(&domain.PiutangDagang{}).Where("sales_invoice = ?", d.Invoice).Count(&pCount)
+				trx.Model(&domain.PiutangDagang{}).Where("is_manual = false AND sales_invoice = ?", d.Invoice).Count(&pCount)
 				if pCount == 0 {
 					s.AutoRecordSalesPiutang(trx, d.CustomerID, d.CustomerName, d.CustomerPhone, d.Invoice, d.TotalNetto, d.AmountPaid, d.CreatedAt)
 					summary.PiutangSynced++

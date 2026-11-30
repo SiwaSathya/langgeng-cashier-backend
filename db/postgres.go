@@ -52,6 +52,29 @@ func New() {
 	}
 
 	_ = db.Exec("ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS shift bigint DEFAULT NULL;")
+	// Pastikan kolom flagging is_manual selalu ada (aman di ENV=production walau AUTO_MIGRATE=false)
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false;")
+	_ = db.Exec("ALTER TABLE piutang_dagangs ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false;")
+	// Backfill aman satu kali untuk data jurnal manual historis (bukan prefix auto-post sistem)
+	_ = db.Exec(`
+		UPDATE journal_entries
+		SET is_manual = true
+		WHERE is_manual = false
+		  AND entry_number NOT LIKE 'JV-SALES-%'
+		  AND entry_number NOT LIKE 'JV-PELUNASAN-%'
+		  AND entry_number NOT LIKE 'JV-BUY-%'
+		  AND entry_number NOT LIKE 'JV-EXP-%'
+		  AND entry_number NOT LIKE 'JV-RETUR-%';
+	`)
+	_ = db.Exec(`
+		UPDATE piutang_dagangs
+		SET is_manual = true
+		WHERE is_manual = false
+		  AND (
+			COALESCE(TRIM(sales_invoice), '') = ''
+			OR sales_invoice NOT IN (SELECT DISTINCT invoice FROM sales WHERE deleted_at IS NULL AND COALESCE(invoice, '') <> '')
+		  );
+	`)
 
 	envVal := strings.ToLower(strings.TrimSpace(os.Getenv("ENV")))
 	autoMigrateVal := strings.ToLower(strings.TrimSpace(os.Getenv("AUTO_MIGRATE")))

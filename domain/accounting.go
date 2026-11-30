@@ -35,6 +35,7 @@ type JournalEntry struct {
 	Reference   string        `gorm:"size:100;index" json:"reference"` // No Nota, No Invoice, No Voucher
 	Location    string        `gorm:"size:100;index" json:"location"`  // Toko Utama, Toko Sudirman, Toko Paye
 	IsChecked   bool          `gorm:"default:false;index" json:"is_checked"`
+	IsManual    bool          `gorm:"default:false;index" json:"is_manual"` // true = input manual akuntan (tidak dihapus saat sync), false = otomatis sistem
 	Items       []JournalItem `gorm:"foreignKey:JournalEntryID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"items"`
 }
 
@@ -76,6 +77,7 @@ type JournalFilter struct {
 	Search    string `query:"search"`
 	Location  string `query:"location"`
 	Status    string `query:"status"` // "checked", "unchecked", or empty for all
+	Source    string `query:"source"` // "manual", "auto", atau kosong untuk semua
 	Page      int    `query:"page"`
 	Limit     int    `query:"limit"`
 }
@@ -139,7 +141,8 @@ type PiutangDagang struct {
 	Kredit        float64   `gorm:"default:0" json:"kredit"` // Pembayaran / Pelunasan
 	SaldoAkhir    float64   `gorm:"default:0" json:"saldo_akhir"`
 	Keterangan    string    `gorm:"size:255" json:"keterangan"`
-	Status        string    `gorm:"size:50" json:"status"` // Belum Lunas, Lunas
+	Status        string    `gorm:"size:50" json:"status"`              // Belum Lunas, Lunas
+	IsManual      bool      `gorm:"default:false;index" json:"is_manual"` // true = input manual akuntan (tidak dihapus saat sync), false = otomatis sistem
 }
 
 type PiutangDagangRequest struct {
@@ -160,6 +163,7 @@ type PiutangFilter struct {
 	EndDate   string `query:"end_date"`
 	Search    string `query:"search"`
 	Status    string `query:"status"`
+	Source    string `query:"source"`   // "manual", "auto", atau kosong untuk semua
 	GroupBy   string `query:"group_by"` // "phone" atau empty
 	Page      int    `query:"page"`
 	Limit     int    `query:"limit"`
@@ -169,8 +173,10 @@ type PiutangFilter struct {
 type SyncAccountingSummary struct {
 	DeletedJournals  int `json:"deleted_journals"`
 	DeletedItems     int `json:"deleted_items"`
-	DeletedPiutang   int `json:"deleted_piutang"`
-	AccountsCreated  int `json:"accounts_created"`
+	DeletedPiutang          int `json:"deleted_piutang"`
+	PreservedManualJournals int `json:"preserved_manual_journals"`
+	PreservedManualPiutang  int `json:"preserved_manual_piutang"`
+	AccountsCreated         int `json:"accounts_created"`
 	SalesSynced      int `json:"sales_synced"`
 	PurchasesSynced  int `json:"purchases_synced"`
 	ExpensesSynced   int `json:"expenses_synced"`
