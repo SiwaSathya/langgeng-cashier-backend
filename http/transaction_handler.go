@@ -358,6 +358,21 @@ func (h *TransactionHandler) GetSales(c *fiber.Ctx) error {
 		filter.Search = c.Query("search")
 	}
 
+	// Otorisasi filter lokasi berbasis JWT:
+	// - Superadmin, Admin, dan Akuntan bebas melihat semua toko (Ketiganya) atau memilih salah satu dari 3 toko.
+	// - Role cabang non-pusat tetap dibatasi pada lokasi cabangnya sendiri.
+	if roleVal := c.Locals("user_role"); roleVal != nil {
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", roleVal))
+		if actorRole == "superadmin" || actorRole == "admin" || actorRole == "akuntan" {
+			filter.UserLocation = ""
+		} else if locVal := c.Locals("user_location"); locVal != nil {
+			actorLoc := NormalizeStoreLocation(fmt.Sprintf("%v", locVal))
+			if actorLoc != "" && !strings.EqualFold(actorLoc, "Toko Utama") && !strings.EqualFold(actorLoc, "Pusat") {
+				filter.UserLocation = actorLoc
+			}
+		}
+	}
+
 	isPaginated := c.Query("page") != "" || c.Query("limit") != ""
 	if isPaginated {
 		filter.Limit = ClampPaginationLimit(filter.Limit, 20, 500)
@@ -832,7 +847,7 @@ func (h *TransactionHandler) LiveSales(c *fiber.Ctx) error {
 		userRole := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", claims["role"])))
 		normalizedRole := strings.ReplaceAll(strings.ReplaceAll(userRole, "-", ""), "_", "")
 
-		if normalizedRole != "superadmin" && normalizedRole != "admin" {
+		if normalizedRole != "superadmin" && normalizedRole != "admin" && normalizedRole != "akuntan" {
 			// Kasir cabang hanya boleh menerima stream penjualan di cabangnya sendiri
 			userLoc := strings.TrimSpace(fmt.Sprintf("%v", claims["location"]))
 			if userLoc == "" || strings.EqualFold(userLoc, "Pusat") {

@@ -497,8 +497,13 @@ func applySalesFilters(query *gorm.DB, f domain.SalesFilter) *gorm.DB {
 	if uLoc != "" && !strings.EqualFold(uLoc, "Toko Utama") && !strings.EqualFold(uLoc, "Pusat") {
 		query = query.Where("location = ? OR location = ''", uLoc)
 	} else {
-		if f.Location != "" && !strings.EqualFold(f.Location, "Semua Toko") && !strings.EqualFold(f.Location, "All") {
-			query = query.Where("location = ?", f.Location)
+		loc := strings.TrimSpace(f.Location)
+		if loc != "" && !strings.EqualFold(loc, "Semua Toko") && !strings.EqualFold(loc, "Semua Lokasi") && !strings.EqualFold(loc, "All") {
+			if strings.EqualFold(loc, "Toko Utama") || strings.EqualFold(loc, "Pusat") {
+				query = query.Where("location = 'Toko Utama' OR location = 'Pusat' OR location = '' OR location IS NULL")
+			} else {
+				query = query.Where("location = ?", loc)
+			}
 		}
 	}
 

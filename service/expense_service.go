@@ -81,9 +81,9 @@ func (s *ExpenseService) GetAll(page, limit int, search, location, shiftStr, shi
 	}
 
 	location = strings.TrimSpace(location)
-	if location != "" && !strings.EqualFold(location, "Semua Toko") {
+	if location != "" && !strings.EqualFold(location, "Semua Toko") && !strings.EqualFold(location, "Semua Lokasi") && !strings.EqualFold(location, "All") {
 		if strings.EqualFold(location, "Pusat") || strings.EqualFold(location, "Toko Utama") {
-			query = query.Where("location = 'Toko Utama' OR location = '' OR location IS NULL")
+			query = query.Where("location = 'Toko Utama' OR location = 'Pusat' OR location = '' OR location IS NULL")
 		} else {
 			query = query.Where("location = ?", location)
 		}

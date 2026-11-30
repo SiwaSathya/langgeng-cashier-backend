@@ -133,9 +133,24 @@ func (h *ExpenseHandler) GetAll(c *fiber.Ctx) error {
 	limit, _ := strconv.Atoi(c.Query("limit", "10"))
 	limit = ClampPaginationLimit(limit, 10, 500)
 	search := c.Query("search", "")
-	location := c.Query("location", "")
+	location := strings.TrimSpace(c.Query("location", ""))
 	shift := c.Query("shift", "")
 	shiftStatus := c.Query("shift_status", "")
+
+	// Otorisasi filter lokasi berbasis JWT:
+	// - Superadmin, Admin, dan Akuntan bebas melihat pengeluaran semua toko (Ketiganya) atau salah satu dari 3 toko.
+	// - Role cabang non-pusat tetap dibatasi pada lokasi cabangnya sendiri.
+	if roleVal := c.Locals("user_role"); roleVal != nil {
+		actorRole := NormalizeUserRole(fmt.Sprintf("%v", roleVal))
+		if actorRole != "superadmin" && actorRole != "admin" && actorRole != "akuntan" {
+			if locVal := c.Locals("user_location"); locVal != nil {
+				actorLoc := NormalizeStoreLocation(fmt.Sprintf("%v", locVal))
+				if actorLoc != "" && !strings.EqualFold(actorLoc, "Toko Utama") && !strings.EqualFold(actorLoc, "Pusat") {
+					location = actorLoc
+				}
+			}
+		}
+	}
 
 	expenses, total, err := h.Service.GetAll(page, limit, search, location, shift, shiftStatus)
 	if err != nil {
