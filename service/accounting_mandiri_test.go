@@ -16,20 +16,20 @@ import (
 
 // TestMandiriEDCDanTransferEndToEnd memastikan pembayaran EDC - MANDIRI, Transfer - MANDIRI,
 // split payment (Tunai + EDC - MANDIRI & Transfer - BCA + Transfer - MANDIRI), dan Pelunasan via EDC - MANDIRI
-// tercatat akurat ke akun MANDIRI di COA, Buku Harian, Rekapitulasi Jurnal, Buku Besar, dan Export Excel.
+// tercatat akurat ke akun BANK MANDIRI (1113) di COA, Buku Harian, Rekapitulasi Jurnal, Buku Besar, dan Export Excel.
 func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 	setupFeatureTestDB(t)
 	database := db.Postgres.DB
 	accountingSvc := service.NewAccountingService(database)
 
-	// 1. Pastikan EnsureStandardAccounts memastikan MANDIRI ada meski kode 1106 sudah terpakai akun lain (mis. BNI 9442)
+	// 1. Pastikan EnsureStandardAccounts memastikan BANK MANDIRI tersedia di COA
 	if _, err := accountingSvc.EnsureStandardAccounts(database); err != nil {
 		t.Fatalf("EnsureStandardAccounts gagal: %v", err)
 	}
 
 	var mandiriAcc domain.Account
-	if err := database.Where("LOWER(name) = ?", "mandiri").First(&mandiriAcc).Error; err != nil || mandiriAcc.ID == 0 {
-		t.Fatalf("akun MANDIRI wajib tersedia di COA setelah EnsureStandardAccounts, err=%v", err)
+	if err := database.Where("LOWER(name) = ?", "bank mandiri").First(&mandiriAcc).Error; err != nil || mandiriAcc.ID == 0 {
+		t.Fatalf("akun BANK MANDIRI wajib tersedia di COA setelah EnsureStandardAccounts, err=%v", err)
 	}
 
 	// Cek juga akun PPN KELUARAN tidak bentrok dengan HUTANG BANK BNI
@@ -125,7 +125,6 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 	})
 
 	// Kasus 4: Split payment Transfer - BCA (Rp 400.000) + Transfer - MANDIRI (Rp 600.000) = Rp 1.000.000
-	// (Sebelumnya BUG: BCA menang if/else sehingga MANDIRI tidak masuk sama sekali!)
 	createSaleWithPMs(invSplitBcaMdr, "Transfer - BCA, Transfer - MANDIRI", 1000000, 1000000, false, []domain.PaymentMethod{
 		{Type: "Transfer - BCA", Amount: "400000", Status: "Lunas"},
 		{Type: "Transfer - MANDIRI", Amount: "600000", Status: "Lunas"},
@@ -146,7 +145,7 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 		loc,
 	)
 
-	// Total MANDIRI yang diharapkan:
+	// Total BANK MANDIRI yang diharapkan:
 	// 500.000 (EDC) + 750.000 (Transfer) + 300.000 (Split Tunai+EDC) + 600.000 (Split BCA+Transfer) + 400.000 (Pelunasan EDC) = 2.550.000
 	const expectedMandiri = 2550000.0
 	const expectedKas = 300000.0 // 200.000 (Split) + 100.000 (DP)
@@ -170,7 +169,7 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 	foundTrfTag := false
 	for _, e := range entries {
 		for _, it := range e.Items {
-			if strings.EqualFold(it.Account.Name, "MANDIRI") {
+			if strings.EqualFold(it.Account.Name, "BANK MANDIRI") {
 				if strings.Contains(it.Description, "EDC - MANDIRI") {
 					foundEDCTag = true
 				}
@@ -185,7 +184,7 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 		}
 	}
 	if !foundEDCTag || !foundTrfTag {
-		t.Errorf("Buku Harian harus memuat keterangan EDC - MANDIRI (%v) dan Transfer - MANDIRI (%v) pada akun MANDIRI", foundEDCTag, foundTrfTag)
+		t.Errorf("Buku Harian harus memuat keterangan EDC - MANDIRI (%v) dan Transfer - MANDIRI (%v) pada akun BANK MANDIRI", foundEDCTag, foundTrfTag)
 	}
 
 	// === VERIFIKASI 2: REKAPITULASI JURNAL ===
@@ -202,8 +201,8 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 		recapByName[strings.ToUpper(it.AccountName)] = it
 	}
 
-	if got := recapByName["MANDIRI"].TotalDebet; math.Abs(got-expectedMandiri) > 0.01 {
-		t.Errorf("Rekapitulasi MANDIRI Debet = %.0f, ingin %.0f", got, expectedMandiri)
+	if got := recapByName["BANK MANDIRI"].TotalDebet; math.Abs(got-expectedMandiri) > 0.01 {
+		t.Errorf("Rekapitulasi BANK MANDIRI Debet = %.0f, ingin %.0f", got, expectedMandiri)
 	}
 	if got := recapByName["KAS"].TotalDebet; math.Abs(got-expectedKas) > 0.01 {
 		t.Errorf("Rekapitulasi KAS Debet = %.0f, ingin %.0f", got, expectedKas)
@@ -218,16 +217,16 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 	// === VERIFIKASI 3: BUKU BESAR (GENERAL LEDGER) ===
 	cards, err := accountingSvc.GetGeneralLedger(mandiriAcc.ID, startDate, endDate, loc)
 	if err != nil {
-		t.Fatalf("GetGeneralLedger MANDIRI gagal: %v", err)
+		t.Fatalf("GetGeneralLedger BANK MANDIRI gagal: %v", err)
 	}
 	if len(cards) != 1 {
-		t.Fatalf("harus mengembalikan tepat 1 kartu Buku Besar MANDIRI, got %d", len(cards))
+		t.Fatalf("harus mengembalikan tepat 1 kartu Buku Besar BANK MANDIRI, got %d", len(cards))
 	}
 	if math.Abs(cards[0].TotalDebet-expectedMandiri) > 0.01 {
-		t.Errorf("Buku Besar MANDIRI TotalDebet = %.0f, ingin %.0f", cards[0].TotalDebet, expectedMandiri)
+		t.Errorf("Buku Besar BANK MANDIRI TotalDebet = %.0f, ingin %.0f", cards[0].TotalDebet, expectedMandiri)
 	}
 	if len(cards[0].Transactions) != 5 {
-		t.Errorf("Buku Besar MANDIRI harus punya 5 mutasi (EDC, Transfer, Split1, Split2, Pelunasan), got %d", len(cards[0].Transactions))
+		t.Errorf("Buku Besar BANK MANDIRI harus punya 5 mutasi (EDC, Transfer, Split1, Split2, Pelunasan), got %d", len(cards[0].Transactions))
 	}
 
 	// === VERIFIKASI 4: EXPORT EXCEL 5 SHEET ===
@@ -253,7 +252,7 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 		found := false
 		for _, r := range rows {
 			for _, cell := range r {
-				if strings.Contains(strings.ToUpper(cell), "MANDIRI") {
+				if strings.Contains(strings.ToUpper(cell), "BANK MANDIRI") {
 					found = true
 					break
 				}
@@ -263,37 +262,37 @@ func TestMandiriEDCDanTransferEndToEnd(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("Sheet %q pada file Excel tidak memuat akun MANDIRI", sheet)
+			t.Errorf("Sheet %q pada file Excel tidak memuat akun BANK MANDIRI", sheet)
 		}
 	}
 }
 
-// TestEnsureStandardAccountsLegacyCodeCollision memastikan akun MANDIRI tetap dibuat secara otomatis
-// meskipun kode default "1106" sudah dipakai oleh akun lain (misalnya "BNI 9442") di database lama.
+// TestEnsureStandardAccountsLegacyCodeCollision memastikan akun BANK MANDIRI tetap dibuat secara otomatis
+// meskipun kode default "1113" sudah dipakai oleh akun lain di database lama.
 func TestEnsureStandardAccountsLegacyCodeCollision(t *testing.T) {
 	setupFeatureTestDB(t)
 	database := db.Postgres.DB
 	accountingSvc := service.NewAccountingService(database)
 
-	// Simulasikan DB yang tidak memiliki akun bernama MANDIRI (rename sementara jika ada)
+	// Simulasikan DB yang tidak memiliki akun bernama BANK MANDIRI (rename sementara jika ada)
 	var prevMandiri domain.Account
-	hadMandiri := database.Unscoped().Where("LOWER(name) = ?", "mandiri").First(&prevMandiri).Error == nil && prevMandiri.ID > 0
-	tempName := fmt.Sprintf("MANDIRI_BACKUP_%d", time.Now().UnixNano())
+	hadMandiri := database.Unscoped().Where("LOWER(name) = ?", "bank mandiri").First(&prevMandiri).Error == nil && prevMandiri.ID > 0
+	tempName := fmt.Sprintf("BANK_MANDIRI_BACKUP_%d", time.Now().UnixNano())
 	if hadMandiri {
 		if err := database.Unscoped().Model(&domain.Account{}).Where("id = ?", prevMandiri.ID).Update("name", tempName).Error; err != nil {
-			t.Fatalf("gagal rename sementara MANDIRI: %v", err)
+			t.Fatalf("gagal rename sementara BANK MANDIRI: %v", err)
 		}
 	}
 
-	// Pastikan kode 1106 sudah terisi (di DB legacy isinya BNI 9442)
-	var createdTemp1106 bool
-	var acc1106 domain.Account
-	if err := database.Unscoped().Where("code = ?", "1106").First(&acc1106).Error; err != nil {
-		acc1106 = domain.Account{Code: "1106", Name: "BNI 9442 TEMP", Type: "ASSET", NormalPosition: "DEBET"}
-		if err := database.Create(&acc1106).Error; err != nil {
-			t.Fatalf("gagal buat dummy 1106: %v", err)
+	// Pastikan kode 1113 sudah terisi oleh akun lain
+	var createdTemp1113 bool
+	var acc1113 domain.Account
+	if err := database.Unscoped().Where("code = ?", "1113").First(&acc1113).Error; err != nil {
+		acc1113 = domain.Account{Code: "1113", Name: "AKUN BENTROK 1113 TEMP", Type: "ASSET", NormalPosition: "DEBET"}
+		if err := database.Create(&acc1113).Error; err != nil {
+			t.Fatalf("gagal buat dummy 1113: %v", err)
 		}
-		createdTemp1106 = true
+		createdTemp1113 = true
 	}
 
 	var newlyCreatedMandiriID uint
@@ -301,26 +300,26 @@ func TestEnsureStandardAccountsLegacyCodeCollision(t *testing.T) {
 		if newlyCreatedMandiriID > 0 {
 			database.Unscoped().Where("id = ?", newlyCreatedMandiriID).Delete(&domain.Account{})
 		}
-		if createdTemp1106 && acc1106.ID > 0 {
-			database.Unscoped().Where("id = ?", acc1106.ID).Delete(&domain.Account{})
+		if createdTemp1113 && acc1113.ID > 0 {
+			database.Unscoped().Where("id = ?", acc1113.ID).Delete(&domain.Account{})
 		}
 		if hadMandiri {
 			database.Unscoped().Model(&domain.Account{}).Where("id = ?", prevMandiri.ID).Update("name", prevMandiri.Name)
 		}
 	})
 
-	// Jalankan EnsureStandardAccounts -> HARUS berhasil membuat akun MANDIRI baru dengan kode bebas bentrok!
+	// Jalankan EnsureStandardAccounts -> HARUS berhasil membuat akun BANK MANDIRI baru dengan kode bebas bentrok!
 	if _, err := accountingSvc.EnsureStandardAccounts(database); err != nil {
-		t.Fatalf("EnsureStandardAccounts gagal saat 1106 bentrok: %v", err)
+		t.Fatalf("EnsureStandardAccounts gagal saat 1113 bentrok: %v", err)
 	}
 
 	var created domain.Account
-	if err := database.Where("LOWER(name) = ?", "mandiri").First(&created).Error; err != nil || created.ID == 0 {
-		t.Fatalf("EnsureStandardAccounts seharusnya membuat akun MANDIRI meski kode 1106 terpakai, err=%v", err)
+	if err := database.Where("LOWER(name) = ?", "bank mandiri").First(&created).Error; err != nil || created.ID == 0 {
+		t.Fatalf("EnsureStandardAccounts seharusnya membuat akun BANK MANDIRI meski kode 1113 terpakai, err=%v", err)
 	}
 	newlyCreatedMandiriID = created.ID
 
-	if created.Code == "1106" {
-		t.Errorf("MANDIRI seharusnya mendapat kode bebas bentrok karena 1106 sudah terpakai")
+	if created.Code == "1113" {
+		t.Errorf("BANK MANDIRI seharusnya mendapat kode bebas bentrok karena 1113 sudah terpakai")
 	}
 }

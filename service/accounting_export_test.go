@@ -44,6 +44,7 @@ func TestExportAccountingExcelMultiSheet(t *testing.T) {
 		Description: "Biaya Operasional Uji Export " + suffix,
 		Reference:   testRef,
 		Location:    testLoc,
+		Status:      "POSTED",
 		IsChecked:   true,
 		Items: []domain.JournalItem{
 			{
@@ -137,13 +138,15 @@ func TestExportAccountingExcelMultiSheet(t *testing.T) {
 	}
 	defer func() { _ = wb.Close() }()
 
-	// Verifikasi tepat 5 sheet dengan nama & urutan sesuai 5 tab Akuntansi
+	// Verifikasi tepat 7 sheet dengan nama & urutan sesuai modul Akuntansi Fase 1
 	expectedSheets := []string{
 		"Buku Harian",
 		"Rekapitulasi Jurnal",
 		"Buku Besar",
 		"Bagan Akun (COA)",
 		"Piutang Dagang",
+		"Laba Rugi",
+		"Neraca",
 	}
 	actualSheets := wb.GetSheetList()
 	if len(actualSheets) != len(expectedSheets) {
@@ -221,5 +224,21 @@ func TestExportAccountingExcelMultiSheet(t *testing.T) {
 	}
 	if !sheetContains("Piutang Dagang", testInv) || !sheetContains("Piutang Dagang", testCustomer) {
 		t.Errorf("sheet Piutang Dagang tidak memuat invoice uji %q / pelanggan %q", testInv, testCustomer)
+	}
+
+	// Sheet 6: Laba Rugi
+	if !sheetContains("Laba Rugi", "LAPORAN LABA RUGI") {
+		t.Errorf("sheet Laba Rugi tidak memiliki judul laporan")
+	}
+	if !sheetContains("Laba Rugi", "LABA BERSIH") {
+		t.Errorf("sheet Laba Rugi tidak memuat baris LABA BERSIH")
+	}
+
+	// Sheet 7: Neraca
+	if !sheetContains("Neraca", "NERACA") {
+		t.Errorf("sheet Neraca tidak memiliki judul laporan")
+	}
+	if !sheetContains("Neraca", "TOTAL ASET") || !sheetContains("Neraca", "TOTAL LIABILITAS") {
+		t.Errorf("sheet Neraca tidak memuat ringkasan ASET dan LIABILITAS")
 	}
 }

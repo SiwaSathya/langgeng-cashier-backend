@@ -22,9 +22,9 @@ func (s *AccountingService) resolveRefundCreditAccount(tx *gorm.DB, refundMethod
 
 // AutoPostReturJournal membukukan jurnal kontra retur penjualan yang selalu seimbang (Debet == Kredit):
 //
-//	Debet  4102 RETUR PENJUALAN (DPP)
-//	Debet  2102 PPN KELUARAN    (PPN 11%)
-//	Kredit 1107 PIUTANG DAGANG  (sebesar debtReduction, jika > 0)
+//	Debet  4105 RETUR PENJUALAN (DPP)
+//	Debet  2104 PPN KELUARAN    (PPN 11%)
+//	Kredit 1102 PIUTANG DAGANG  (sebesar debtReduction, jika > 0)
 //	Kredit 1101 KAS / Bank      (sebesar cashRefund, jika > 0)
 func (s *AccountingService) AutoPostReturJournal(
 	tx *gorm.DB,
@@ -50,13 +50,12 @@ func (s *AccountingService) AutoPostReturJournal(
 		return
 	}
 
-	returAcc := s.findOrRestoreAccount(tx, "4102", "RETUR PENJUALAN", "REVENUE", "DEBET", "Retur Penjualan Barang Pelanggan (Kontra Pendapatan)")
-	ppnAcc := s.findOrRestoreAccount(tx, "2102", "PPN KELUARAN", "LIABILITY", "KREDIT", "Pajak Pertambahan Nilai Keluaran 11%")
+	returAcc := s.findOrRestoreAccount(tx, "4105", "RETUR PENJUALAN", "REVENUE", "DEBET", "Retur Penjualan Barang Pelanggan (Kontra Pendapatan)")
+	ppnAcc := s.findOrRestoreAccount(tx, "2104", "PPN KELUARAN", "LIABILITY", "KREDIT", "Pajak Pertambahan Nilai Keluaran 11%")
 	if returAcc.ID == 0 {
 		return
 	}
 
-	// Normalisasi agar total kredit pasti sama dengan refundAmount
 	if debtReduction < 0 {
 		debtReduction = 0
 	}
@@ -69,12 +68,14 @@ func (s *AccountingService) AutoPostReturJournal(
 	}
 
 	dppRetur := math.Round(refundAmount / 1.11)
-	ppnRetur := refundAmount - dppRetur
+	ppnRetur := roundMoney(refundAmount - dppRetur)
+	loc := NormalizeStockLocation(location)
 
 	items := []domain.JournalItem{
 		{
 			AccountID:   returAcc.ID,
 			Description: fmt.Sprintf("Retur Penjualan Nota %s", invoice),
+			Branch:      loc,
 			Debet:       dppRetur,
 			Kredit:      0,
 		},
@@ -84,21 +85,23 @@ func (s *AccountingService) AutoPostReturJournal(
 		items = append(items, domain.JournalItem{
 			AccountID:   ppnAcc.ID,
 			Description: "Pengurangan PPN Keluaran (Retur 11%)",
+			Branch:      loc,
 			Debet:       ppnRetur,
 			Kredit:      0,
 		})
 	} else {
-		items[0].Debet = refundAmount
+		items[0].Debet = roundMoney(refundAmount)
 	}
 
 	if debtReduction > 0 {
-		piutangAcc := s.findOrRestoreAccount(tx, "1107", "PIUTANG DAGANG", "ASSET", "DEBET", "Piutang Usaha Pelanggan")
+		piutangAcc := s.findOrRestoreAccount(tx, "1102", "PIUTANG DAGANG", "ASSET", "DEBET", "Piutang Usaha Pelanggan")
 		if piutangAcc.ID > 0 {
 			items = append(items, domain.JournalItem{
 				AccountID:   piutangAcc.ID,
 				Description: fmt.Sprintf("Pengurangan Piutang Nota %s (Retur)", invoice),
+				Branch:      loc,
 				Debet:       0,
-				Kredit:      debtReduction,
+				Kredit:      roundMoney(debtReduction),
 			})
 		} else {
 			cashRefund += debtReduction
@@ -113,12 +116,12 @@ func (s *AccountingService) AutoPostReturJournal(
 		items = append(items, domain.JournalItem{
 			AccountID:   creditAcc.ID,
 			Description: fmt.Sprintf("Pengembalian Dana Retur (%s)", creditAcc.Name),
+			Branch:      loc,
 			Debet:       0,
-			Kredit:      cashRefund,
+			Kredit:      roundMoney(cashRefund),
 		})
 	}
 
-	// Safety check balance
 	var sumD, sumK float64
 	for _, it := range items {
 		sumD += it.Debet
@@ -128,17 +131,23 @@ func (s *AccountingService) AutoPostReturJournal(
 		return
 	}
 
-	loc := NormalizeStockLocation(location)
 	if date.IsZero() {
 		date = time.Now()
 	}
 
+	now := time.Now()
 	entry := domain.JournalEntry{
 		EntryNumber: entryNumber,
 		Date:        date,
 		Description: fmt.Sprintf("RETUR PENJUALAN #%d NOTA %s (%s)", returID, invoice, strings.TrimSpace(refundMethod)),
 		Reference:   invoice,
 		Location:    loc,
+		Status:      "POSTED",
+		EntryType:   "AUTO_RETUR",
+		IsManual:    false,
+		CreatedBy:   "SYSTEM",
+		PostedBy:    "SYSTEM",
+		PostedAt:    &now,
 		Items:       items,
 	}
 	_ = tx.Create(&entry).Error
@@ -178,8 +187,8 @@ func (s *AccountingService) AutoAdjustPiutangOnRetur(tx *gorm.DB, invoice string
 		return
 	}
 
-	p.Kredit += debtReduction
-	p.SaldoAkhir = p.SaldoAwal + p.Debet - p.Kredit
+	p.Kredit = roundMoney(p.Kredit + debtReduction)
+	p.SaldoAkhir = roundMoney(p.SaldoAwal + p.Debet - p.Kredit)
 	if p.SaldoAkhir <= 0.01 {
 		p.SaldoAkhir = 0
 		p.Status = "Lunas"
@@ -211,11 +220,11 @@ func (s *AccountingService) ReversePiutangOnReturCancel(tx *gorm.DB, invoice str
 		return
 	}
 
-	p.Kredit -= debtReduction
+	p.Kredit = roundMoney(p.Kredit - debtReduction)
 	if p.Kredit < 0 {
 		p.Kredit = 0
 	}
-	p.SaldoAkhir = p.SaldoAwal + p.Debet - p.Kredit
+	p.SaldoAkhir = roundMoney(p.SaldoAwal + p.Debet - p.Kredit)
 	if p.SaldoAkhir > 0.01 {
 		p.Status = "Belum Lunas"
 	} else {

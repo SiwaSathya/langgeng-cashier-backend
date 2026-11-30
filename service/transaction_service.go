@@ -229,7 +229,7 @@ func (s *TransactionService) CreateSales(req domain.CreateTransactionRequest) (*
 			isCredit := req.IsDp || req.IsBon
 			s.AccountingSvc.AutoPostSalesJournal(tx, invoice, req.PaymentMethod, totalNettoAll, req.AmountPaid, isCredit, time.Now(), location)
 			if isCredit {
-				s.AccountingSvc.AutoRecordSalesPiutang(tx, customerID, req.Customer.Name, req.Customer.PhoneNumber, invoice, totalNettoAll, req.AmountPaid, time.Now())
+				s.AccountingSvc.AutoRecordSalesPiutang(tx, customerID, req.Customer.Name, req.Customer.PhoneNumber, invoice, totalNettoAll, req.AmountPaid, time.Now(), location)
 			}
 		}
 

@@ -193,26 +193,33 @@ func TestEnsureStandardAccountsWithSoftDeleted(t *testing.T) {
 		t.Fatalf("failed initial EnsureStandardAccounts: %v", err)
 	}
 
-	// Soft-delete akun '1108' (PERSEDIAAN BARANG DAGANG) dan '6199' (BIAYA LAIN LAIN)
-	codesToTest := []string{"1108", "6199"}
-	for _, code := range codesToTest {
-		if err := database.Where("code = ?", code).Delete(&domain.Account{}).Error; err != nil {
-			t.Fatalf("failed to soft delete account %s: %v", code, err)
+	// Soft-delete akun standar "PERSEDIAAN BARANG DAGANGAN" dan "BIAYA LAIN LAIN"
+	namesToTest := []string{"PERSEDIAAN BARANG DAGANGAN", "BIAYA LAIN LAIN"}
+	var codesToTest []string
+	for _, name := range namesToTest {
+		var acc domain.Account
+		if err := database.Where("LOWER(name) = LOWER(?)", name).First(&acc).Error; err != nil {
+			t.Fatalf("expected standard account %q to exist before soft-delete: %v", name, err)
+		}
+		codesToTest = append(codesToTest, acc.Code)
+
+		if err := database.Where("code = ?", acc.Code).Delete(&domain.Account{}).Error; err != nil {
+			t.Fatalf("failed to soft delete account %s (%s): %v", acc.Code, name, err)
 		}
 
 		// Verifikasi bahwa secara default (scoped), akun dianggap record not found
 		var checkDeleted domain.Account
-		if err := database.Where("code = ?", code).First(&checkDeleted).Error; err == nil {
-			t.Fatalf("expected account %s to be soft-deleted and not found, but was found", code)
+		if err := database.Where("code = ?", acc.Code).First(&checkDeleted).Error; err == nil {
+			t.Fatalf("expected account %s to be soft-deleted and not found, but was found", acc.Code)
 		}
 
 		// Namun dengan Unscoped(), akun tetap ada dengan deleted_at != nil
 		var checkUnscoped domain.Account
-		if err := database.Unscoped().Where("code = ?", code).First(&checkUnscoped).Error; err != nil {
-			t.Fatalf("expected account %s to exist in Unscoped(), err: %v", code, err)
+		if err := database.Unscoped().Where("code = ?", acc.Code).First(&checkUnscoped).Error; err != nil {
+			t.Fatalf("expected account %s to exist in Unscoped(), err: %v", acc.Code, err)
 		}
 		if !checkUnscoped.DeletedAt.Valid {
-			t.Fatalf("expected account %s to have DeletedAt.Valid == true", code)
+			t.Fatalf("expected account %s to have DeletedAt.Valid == true", acc.Code)
 		}
 	}
 

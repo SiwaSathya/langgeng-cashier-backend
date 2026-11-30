@@ -973,6 +973,27 @@ func (s *OpnameService) ApproveSessionWithOptions(opnameID uint, approverID stri
 		return nil, fmt.Errorf("gagal menyelesaikan dokumen opname: %w", err)
 	}
 
+	// 4b. Auto-Journal Selisih Persediaan Stock Opname ke Buku Besar (ACID via SavePoint)
+	if tx.Migrator().HasTable(&domain.Account{}) &&
+		tx.Migrator().HasTable(&domain.JournalEntry{}) &&
+		tx.Migrator().HasTable(&domain.JournalItem{}) &&
+		tx.Migrator().HasTable(&domain.AccountingPeriod{}) &&
+		tx.Migrator().HasTable(&domain.AccountingAuditLog{}) {
+		var invAccCount int64
+		if tx.Model(&domain.Account{}).Where("code = ? AND is_header = false", "1115").Count(&invAccCount).Error == nil && invAccCount > 0 {
+			tx.SavePoint("sp_opname_journal")
+			accSvc := NewAccountingService(s.DB)
+			if _, jErr := accSvc.AutoPostStockOpnameJournal(tx, &opname, targetItems, domain.AccountingActor{
+				UserID: approverID,
+				Name:   approverID,
+				Role:   "approver",
+			}); jErr != nil {
+				tx.RollbackTo("sp_opname_journal")
+				fmt.Printf("⚠️ AutoPostStockOpnameJournal(%s) dilewati: %v\n", opname.OpnameNo, jErr)
+			}
+		}
+	}
+
 	if err := tx.Commit().Error; err != nil {
 		return nil, fmt.Errorf("gagal commit approval opname: %w", err)
 	}

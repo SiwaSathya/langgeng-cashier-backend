@@ -72,11 +72,24 @@ func main() {
 		ProxyHeader: fiber.HeaderXForwardedFor, // Membaca IP asli client di balik reverse proxy Railway untuk Rate Limiter & Brute-Force Guard
 		ReadTimeout: 15 * time.Second,          // Anti-Slowloris DoS: tutup koneksi HTTP yang menggantung saat kirim request
 		IdleTimeout: 60 * time.Second,          // Tutup koneksi keep-alive idle agar worker 1 vCPU tidak terkuras (tetap aman untuk SSE)
+		ErrorHandler: func(c *fiber.Ctx, err error) error {
+			code := fiber.StatusInternalServerError
+			msg := err.Error()
+			if e, ok := err.(*fiber.Error); ok {
+				code = e.Code
+				msg = e.Message
+			}
+			return c.Status(code).JSON(fiber.Map{"error": msg})
+		},
 	})
 
 	// 1. Kompresi HTTP Response (Gzip/Brotli) untuk Menghemat Bandwidth Keluar (Egress) hingga 70-85%
+	// Lewati kompresi pada rute SSE (/stream) agar chunk progress & live update terkirim real-time tanpa buffering
 	app.Use(compress.New(compress.Config{
 		Level: compress.LevelBestSpeed,
+		Next: func(c *fiber.Ctx) bool {
+			return strings.Contains(c.Path(), "/stream")
+		},
 	}))
 
 	// 1. Logger Request HTTP

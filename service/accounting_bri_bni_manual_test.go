@@ -16,10 +16,10 @@ import (
 
 // TestBRIBNISeparationEDCvsTransferAndSync memverifikasi bahwa pembayaran BRI dan BNI
 // dibedakan berdasarkan EDC vs Transfer baik saat transaksi langsung maupun setelah SyncAllAccounting:
-//   - EDC - BRI      -> BRI 4560
-//   - Transfer - BRI -> BRI 5563
-//   - EDC - BNI      -> BNI 3815
-//   - Transfer - BNI -> BNI 9442
+//   - EDC - BRI      -> 1107 BRI 4560
+//   - Transfer - BRI -> 1108 BRI 5563
+//   - Transfer - BNI -> 1110 BNI 9442
+//   - EDC - BNI      -> 1111 BNI 3815
 func TestBRIBNISeparationEDCvsTransferAndSync(t *testing.T) {
 	setupFeatureTestDB(t)
 	database := db.Postgres.DB
@@ -144,10 +144,12 @@ func TestBRIBNISeparationEDCvsTransferAndSync(t *testing.T) {
 }
 
 // TestSyncAllAccountingPreservesManualEntriesAndPiutang memastikan:
-//  1. Jurnal & Piutang yang dibuat manual (CreateJournalEntry / CreatePiutang) otomatis mendapat flag is_manual = true.
-//  2. Saat SyncAllAccounting dijalankan, HANYA data otomatis (is_manual = false) yang di-wipe & di-generate ulang;
-//     seluruh data manual (is_manual = true) tetap utuh dengan ID dan isi yang sama.
-//  3. Filter source=manual vs source=auto dan kolom "Sumber" pada Export Excel bekerja akurat.
+//  1. Seluruh 69 akun COA fix dari StandardCOAAccounts() tersedia aktif setelah EnsureStandardAccounts.
+//  2. Akun COA, Jurnal, dan Piutang yang dibuat manual (CreateAccount / CreateJournalEntry / CreatePiutang)
+//     otomatis mendapat flag is_manual = true.
+//  3. Saat SyncAllAccounting dijalankan, HANYA data otomatis (is_manual = false) yang di-wipe & di-generate ulang;
+//     seluruh data manual (is_manual = true) pada COA, Jurnal, dan Piutang tetap utuh dengan ID dan isi yang sama.
+//  4. Filter source=manual vs source=auto dan kolom "Sumber" pada Export Excel (Sheet 1, Sheet 4 COA, Sheet 5 Piutang) bekerja akurat.
 func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 	setupFeatureTestDB(t)
 	database := db.Postgres.DB
@@ -155,6 +157,18 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 
 	if _, err := accountingSvc.EnsureStandardAccounts(database); err != nil {
 		t.Fatalf("EnsureStandardAccounts gagal: %v", err)
+	}
+
+	// 0. Pastikan seluruh 69 akun COA fix terdaftar aktif di database
+	stdAccounts := service.StandardCOAAccounts()
+	if len(stdAccounts) != 69 {
+		t.Fatalf("StandardCOAAccounts harus berisi tepat 69 akun COA fix, got %d", len(stdAccounts))
+	}
+	for _, std := range stdAccounts {
+		var found domain.Account
+		if err := database.Where("LOWER(name) = ?", strings.ToLower(std.Name)).First(&found).Error; err != nil || found.ID == 0 {
+			t.Errorf("akun COA fix %s (%s) tidak ditemukan setelah EnsureStandardAccounts: %v", std.Code, std.Name, err)
+		}
 	}
 
 	var kasAcc, bebanAcc domain.Account
@@ -179,7 +193,24 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 	testDate := time.Date(2027, 7, 15, 9, 30, 0, 0, time.Local)
 	loc := "Toko Paye"
 
-	// 1. Buat 1 Jurnal MANUAL oleh Akuntan
+	// 1. Buat 1 Akun COA MANUAL oleh Akuntan
+	manualCode := fmt.Sprintf("99%s", suffix[len(suffix)-4:])
+	manualAccount, err := accountingSvc.CreateAccount(domain.AccountRequest{
+		Code:           manualCode,
+		Name:           "AKUN MANUAL TEST " + suffix,
+		Type:           "EXPENSE",
+		NormalPosition: "DEBET",
+		InitialBalance: 50000,
+		Description:    "Akun tambahan manual oleh akuntan",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount manual gagal: %v", err)
+	}
+	if !manualAccount.IsManual {
+		t.Fatalf("akun buatan CreateAccount wajib memiliki IsManual = true")
+	}
+
+	// 2. Buat 1 Jurnal MANUAL oleh Akuntan
 	manualJournal, err := accountingSvc.CreateJournalEntry(domain.CreateJournalRequest{
 		Date:        testDateStr,
 		Description: "Penyesuaian Manual Akuntan " + suffix,
@@ -197,7 +228,7 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 		t.Fatalf("jurnal buatan CreateJournalEntry wajib memiliki IsManual = true")
 	}
 
-	// 2. Buat 1 Piutang MANUAL oleh Akuntan
+	// 3. Buat 1 Piutang MANUAL oleh Akuntan
 	manualPiutang, err := accountingSvc.CreatePiutang(domain.PiutangDagangRequest{
 		CustomerName:  "Pelanggan Piutang Manual " + suffix,
 		CustomerPhone: "089900011122",
@@ -215,7 +246,7 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 		t.Fatalf("piutang buatan CreatePiutang wajib memiliki IsManual = true")
 	}
 
-	// 3. Buat 1 Penjualan DP otomatis (menghasilkan jurnal otomatis + piutang otomatis)
+	// 4. Buat 1 Penjualan DP otomatis (menghasilkan jurnal otomatis + piutang otomatis)
 	autoInv := "PJL-AUTO-SYNC-" + suffix
 	autoSale := domain.Sales{
 		Invoice:       autoInv,
@@ -237,6 +268,7 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
+		database.Unscoped().Delete(&domain.Account{}, manualAccount.ID)
 		database.Unscoped().Where("journal_entry_id = ?", manualJournal.ID).Delete(&domain.JournalItem{})
 		database.Unscoped().Delete(&domain.JournalEntry{}, manualJournal.ID)
 		database.Unscoped().Delete(&domain.PiutangDagang{}, manualPiutang.ID)
@@ -250,16 +282,28 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 		database.Unscoped().Delete(&autoSale)
 	})
 
-	// 4. Jalankan SyncAllAccounting -> data manual WAJIB tetap ada, data otomatis di-sync bersih
+	// 5. Jalankan SyncAllAccounting -> seluruh data manual (COA, Jurnal, Piutang) WAJIB tetap utuh!
 	summary, err := accountingSvc.SyncAllAccounting(database)
 	if err != nil {
 		t.Fatalf("SyncAllAccounting gagal: %v", err)
+	}
+	if summary.PreservedManualAccounts < 1 {
+		t.Errorf("summary.PreservedManualAccounts harus >= 1, got %d", summary.PreservedManualAccounts)
 	}
 	if summary.PreservedManualJournals < 1 {
 		t.Errorf("summary.PreservedManualJournals harus >= 1, got %d", summary.PreservedManualJournals)
 	}
 	if summary.PreservedManualPiutang < 1 {
 		t.Errorf("summary.PreservedManualPiutang harus >= 1, got %d", summary.PreservedManualPiutang)
+	}
+
+	// Pastikan Akun COA Manual masih utuh dengan ID, Code, InitialBalance, dan IsManual = true
+	var checkManualAcc domain.Account
+	if err := database.First(&checkManualAcc, manualAccount.ID).Error; err != nil {
+		t.Fatalf("Akun COA manual ID=%d terhapus saat SyncAllAccounting! err=%v", manualAccount.ID, err)
+	}
+	if !checkManualAcc.IsManual || checkManualAcc.Code != manualCode || math.Abs(checkManualAcc.InitialBalance-50000) > 0.01 {
+		t.Errorf("Akun COA manual berubah setelah sync: %+v", checkManualAcc)
 	}
 
 	// Pastikan Jurnal Manual masih utuh dengan ID yang SAMA dan 2 items utuh
@@ -290,7 +334,34 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 		t.Fatalf("Piutang otomatis untuk %s tidak terbentuk saat SyncAllAccounting: %v", autoInv, err)
 	}
 
-	// 5. Cek Filter Source ("manual" vs "auto") pada GetAllJournalEntries & GetAllPiutang
+	// 6. Cek Filter Source ("manual" vs "auto") pada GetAllAccounts & GetAllJournalEntries
+	manualAccs, err := accountingSvc.GetAllAccounts("manual")
+	if err != nil {
+		t.Fatalf("GetAllAccounts('manual') gagal: %v", err)
+	}
+	foundManualAcc := false
+	for _, a := range manualAccs {
+		if !a.IsManual {
+			t.Errorf("GetAllAccounts('manual') mengembalikan akun otomatis ID=%d (%s)", a.ID, a.Name)
+		}
+		if a.ID == manualAccount.ID {
+			foundManualAcc = true
+		}
+	}
+	if !foundManualAcc {
+		t.Errorf("GetAllAccounts('manual') tidak menemukan akun manual ID=%d", manualAccount.ID)
+	}
+
+	autoAccs, err := accountingSvc.GetAllAccounts("auto")
+	if err != nil {
+		t.Fatalf("GetAllAccounts('auto') gagal: %v", err)
+	}
+	for _, a := range autoAccs {
+		if a.IsManual {
+			t.Errorf("GetAllAccounts('auto') tidak boleh mengembalikan akun manual ID=%d (%s)", a.ID, a.Name)
+		}
+	}
+
 	manualList, _, err := accountingSvc.GetAllJournalEntries(domain.JournalFilter{
 		StartDate: "2027-07-01", EndDate: "2027-07-31", Location: loc, Source: "manual", Page: 1, Limit: 50,
 	})
@@ -313,7 +384,7 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 		}
 	}
 
-	// 6. Cek Export Excel memuat label "Manual" dan "Otomatis" di Buku Harian & Piutang Dagang
+	// 7. Cek Export Excel memuat label "Manual" dan "Otomatis" di Buku Harian, Bagan Akun (COA), & Piutang Dagang
 	xlsxBytes, err := accountingSvc.ExportJournalsExcel(domain.JournalFilter{
 		StartDate: "2027-07-01",
 		EndDate:   "2027-07-31",
@@ -341,6 +412,9 @@ func TestSyncAllAccountingPreservesManualEntriesAndPiutang(t *testing.T) {
 
 	if !sheetHas("Buku Harian", "Manual") || !sheetHas("Buku Harian", "Otomatis") {
 		t.Errorf("Sheet Buku Harian di Excel harus memuat label sumber Manual dan Otomatis")
+	}
+	if !sheetHas("Bagan Akun (COA)", "Manual") || !sheetHas("Bagan Akun (COA)", "Otomatis") {
+		t.Errorf("Sheet Bagan Akun (COA) di Excel harus memuat label sumber Manual dan Otomatis")
 	}
 	if !sheetHas("Piutang Dagang", "Manual") || !sheetHas("Piutang Dagang", "Otomatis") {
 		t.Errorf("Sheet Piutang Dagang di Excel harus memuat label sumber Manual dan Otomatis")

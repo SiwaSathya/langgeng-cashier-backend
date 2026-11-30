@@ -52,10 +52,72 @@ func New() {
 	}
 
 	_ = db.Exec("ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS shift bigint DEFAULT NULL;")
-	// Pastikan kolom flagging is_manual selalu ada (aman di ENV=production walau AUTO_MIGRATE=false)
+
+	// =========================================================================
+	// MIGRASI NON-DESTRUKTIF AKUNTANSI FASE 1 (AMAN DI PRODUCTION WALAU AUTO_MIGRATE=false)
+	// =========================================================================
+	// 1. Flag is_manual + hierarki COA + klasifikasi fiskal + arus kas
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false;")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS parent_id bigint DEFAULT NULL;")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS is_header boolean NOT NULL DEFAULT false;")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS level integer NOT NULL DEFAULT 2;")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS account_group varchar(50) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS fiscal_classification varchar(30) NOT NULL DEFAULT 'DEDUCTIBLE';")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS cash_flow_category varchar(30) NOT NULL DEFAULT 'OPERATING';")
+	_ = db.Exec("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;")
+
+	// 2. Status Draft/Posted/Voided, EntryType, CostCenter, Reversing Links & Audit Fields pada journal_entries
 	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false;")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS cost_center varchar(100) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS status varchar(20) NOT NULL DEFAULT 'POSTED';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS entry_type varchar(30) NOT NULL DEFAULT 'GENERAL';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS reversed_from_id bigint DEFAULT NULL;")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS reversing_entry_id bigint DEFAULT NULL;")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS void_reason varchar(255) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS created_by varchar(100) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS updated_by varchar(100) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS posted_by varchar(100) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS posted_at timestamptz DEFAULT NULL;")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS voided_by varchar(100) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS voided_at timestamptz DEFAULT NULL;")
+
+	// 3. Branch & CostCenter per baris jurnal
+	_ = db.Exec("ALTER TABLE journal_items ADD COLUMN IF NOT EXISTS branch varchar(100) NOT NULL DEFAULT '';")
+	_ = db.Exec("ALTER TABLE journal_items ADD COLUMN IF NOT EXISTS cost_center varchar(100) NOT NULL DEFAULT '';")
+
+	// 4. Flag is_manual, due_date & location pada piutang_dagangs
 	_ = db.Exec("ALTER TABLE piutang_dagangs ADD COLUMN IF NOT EXISTS is_manual boolean NOT NULL DEFAULT false;")
-	// Backfill aman satu kali untuk data jurnal manual historis (bukan prefix auto-post sistem)
+	_ = db.Exec("ALTER TABLE piutang_dagangs ADD COLUMN IF NOT EXISTS due_date timestamptz DEFAULT NULL;")
+	_ = db.Exec("ALTER TABLE piutang_dagangs ADD COLUMN IF NOT EXISTS location varchar(100) NOT NULL DEFAULT '';")
+
+	// 5. Upgrade presisi nominal ke NUMERIC(18,2) secara aman (mencegah floating-point rounding error di DB)
+	_ = db.Exec("ALTER TABLE accounts ALTER COLUMN initial_balance TYPE NUMERIC(18,2) USING COALESCE(initial_balance, 0)::NUMERIC(18,2);")
+	_ = db.Exec("ALTER TABLE journal_items ALTER COLUMN debet TYPE NUMERIC(18,2) USING COALESCE(debet, 0)::NUMERIC(18,2);")
+	_ = db.Exec("ALTER TABLE journal_items ALTER COLUMN kredit TYPE NUMERIC(18,2) USING COALESCE(kredit, 0)::NUMERIC(18,2);")
+	_ = db.Exec("ALTER TABLE piutang_dagangs ALTER COLUMN saldo_awal TYPE NUMERIC(18,2) USING COALESCE(saldo_awal, 0)::NUMERIC(18,2);")
+	_ = db.Exec("ALTER TABLE piutang_dagangs ALTER COLUMN debet TYPE NUMERIC(18,2) USING COALESCE(debet, 0)::NUMERIC(18,2);")
+	_ = db.Exec("ALTER TABLE piutang_dagangs ALTER COLUMN kredit TYPE NUMERIC(18,2) USING COALESCE(kredit, 0)::NUMERIC(18,2);")
+	_ = db.Exec("ALTER TABLE piutang_dagangs ALTER COLUMN saldo_akhir TYPE NUMERIC(18,2) USING COALESCE(saldo_akhir, 0)::NUMERIC(18,2);")
+
+	// 6. Pastikan tabel Fase 1 & Fase 2 selalu tersedia di production maupun dev (non-destruktif)
+	_ = db.AutoMigrate(
+		&domain.AccountingSetting{},
+		&domain.AccountingPeriod{},
+		&domain.AccountingAuditLog{},
+		&domain.CashBankTransaction{},
+		&domain.BankReconciliation{},
+		&domain.BankStatementLine{},
+		&domain.UtangDagang{},
+		&domain.FixedAsset{},
+		&domain.AssetDepreciationLog{},
+		&domain.TaxContact{},
+		&domain.TaxRate{},
+		&domain.ManualFiscalAdjustment{},
+		&domain.TaxWithholdingRecord{},
+	)
+
+	// 7. Backfill aman untuk data historis
+	_ = db.Exec("UPDATE journal_entries SET status = 'POSTED' WHERE status IS NULL OR TRIM(status) = '';")
 	_ = db.Exec(`
 		UPDATE journal_entries
 		SET is_manual = true
@@ -102,9 +164,18 @@ func RegisterTableToMigrate(db *gorm.DB) {
 		&domain.Retur{},
 		&domain.Attendance{},
 		&domain.Account{},
+		&domain.AccountingSetting{},
+		&domain.AccountingPeriod{},
+		&domain.AccountingAuditLog{},
 		&domain.JournalEntry{},
 		&domain.JournalItem{},
 		&domain.PiutangDagang{},
+		&domain.UtangDagang{},
+		&domain.CashBankTransaction{},
+		&domain.BankReconciliation{},
+		&domain.BankStatementLine{},
+		&domain.FixedAsset{},
+		&domain.AssetDepreciationLog{},
 		&domain.PaymentMethod{},
 		&domain.ProductStock{},
 		&domain.ProductImage{},
