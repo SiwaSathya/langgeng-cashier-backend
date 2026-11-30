@@ -227,7 +227,7 @@ func (s *TransactionService) CreateSales(req domain.CreateTransactionRequest) (*
 		// 4. Catat Jurnal & Piutang Dagang jika DP atau Bon
 		if s.AccountingSvc != nil {
 			isCredit := req.IsDp || req.IsBon
-			s.AccountingSvc.AutoPostSalesJournal(tx, invoice, req.PaymentMethod, totalNettoAll, req.AmountPaid, isCredit, time.Now())
+			s.AccountingSvc.AutoPostSalesJournal(tx, invoice, req.PaymentMethod, totalNettoAll, req.AmountPaid, isCredit, time.Now(), location)
 			if isCredit {
 				s.AccountingSvc.AutoRecordSalesPiutang(tx, customerID, req.Customer.Name, req.Customer.PhoneNumber, invoice, totalNettoAll, req.AmountPaid, time.Now())
 			}
@@ -809,9 +809,25 @@ func (s *TransactionService) PelunasanSales(identifier string, req domain.Peluna
 			return err
 		}
 
-		// 3. UPDATE JURNAL & SETTLEMENT PIUTANG (Gunakan pelunasanMethodName agar akurat masuk ke rekening pelunasan)
+		// 3. UPDATE JURNAL & SETTLEMENT PIUTANG (Gunakan rincian metode pelunasan aktual agar akurat masuk ke rekening pelunasan termasuk EDC/Transfer MANDIRI)
 		if s.AccountingSvc != nil {
-			s.AccountingSvc.AutoPostSalesJournal(tx, invoice, pelunasanMethodName, pelunasanAmount, pelunasanAmount, false, time.Now())
+			var invoiceTotalNetto float64
+			for _, item := range salesList {
+				invoiceTotalNetto += item.TotalNetto
+			}
+			loc := salesList[0].Location
+			if strings.TrimSpace(loc) == "" {
+				loc = "Toko Utama"
+			}
+			pelPms := make([]domain.PaymentMethod, 0, len(req.PaymentMethods))
+			for _, pm := range req.PaymentMethods {
+				pelPms = append(pelPms, domain.PaymentMethod{
+					Type:   pm.Type,
+					Amount: pm.Amount,
+					Status: "Pelunasan",
+				})
+			}
+			s.AccountingSvc.AutoPostPelunasanJournal(tx, invoice, pelPms, pelunasanMethodName, pelunasanAmount, invoiceTotalNetto, time.Now(), loc)
 			s.AccountingSvc.AutoSettleSalesPiutang(tx, invoice, pelunasanAmount)
 		}
 

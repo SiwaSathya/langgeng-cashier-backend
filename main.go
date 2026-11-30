@@ -30,6 +30,11 @@ func main() {
 		log.Fatal(err)
 	}
 	accountingService := service.NewAccountingService(db.Postgres.DB)
+	if createdAcc, err := accountingService.EnsureStandardAccounts(db.Postgres.DB); err != nil {
+		log.Printf("[Accounting] Peringatan saat memastikan akun standar COA: %v", err)
+	} else if createdAcc > 0 {
+		log.Printf("[Accounting] %d akun standar COA berhasil dibuat/dipulihkan.", createdAcc)
+	}
 	prodService := service.NewProductService(db.Postgres.DB)
 	trxService := service.NewTransactionService(db.Postgres.DB, accountingService)
 	purchaseService := service.NewPurchaseService(db.Postgres.DB, accountingService)

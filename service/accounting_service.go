@@ -10,7 +10,6 @@ import (
 	"backend-cashier/domain"
 
 	"github.com/google/uuid"
-	"github.com/xuri/excelize/v2"
 	"gorm.io/gorm"
 )
 
@@ -364,129 +363,6 @@ func (s *AccountingService) GetAllJournalEntries(f domain.JournalFilter) ([]doma
 	return entries, total, err
 }
 
-// ExportJournalsExcel mengekspor data Buku Harian ke file Excel (.xlsx) sesuai filter periode (hari/bulan/tahun), lokasi toko, dan status cek
-func (s *AccountingService) ExportJournalsExcel(f domain.JournalFilter) ([]byte, error) {
-	if f.Month > 0 && f.Year > 0 && (f.StartDate == "" || f.EndDate == "") {
-		firstDay := time.Date(f.Year, time.Month(f.Month), 1, 0, 0, 0, 0, time.Local)
-		lastDay := firstDay.AddDate(0, 1, -1)
-		f.StartDate = firstDay.Format("2006-01-02")
-		f.EndDate = lastDay.Format("2006-01-02")
-	} else if f.Year > 0 && (f.StartDate == "" || f.EndDate == "") {
-		f.StartDate = fmt.Sprintf("%04d-01-01", f.Year)
-		f.EndDate = fmt.Sprintf("%04d-12-31", f.Year)
-	}
-
-	query := s.DB.Model(&domain.JournalEntry{}).Preload("Items.Account")
-
-	if f.StartDate != "" && f.EndDate != "" {
-		query = query.Where("date BETWEEN ? AND ?", f.StartDate+" 00:00:00", f.EndDate+" 23:59:59")
-	} else if f.StartDate != "" {
-		query = query.Where("date >= ?", f.StartDate+" 00:00:00")
-	} else if f.EndDate != "" {
-		query = query.Where("date <= ?", f.EndDate+" 23:59:59")
-	}
-
-	if f.Search != "" {
-		pattern := "%" + strings.ToLower(f.Search) + "%"
-		query = query.Where("LOWER(description) LIKE ? OR LOWER(reference) LIKE ? OR LOWER(entry_number) LIKE ?", pattern, pattern, pattern)
-	}
-	if f.Location != "" && !strings.EqualFold(f.Location, "Semua Toko") {
-		query = query.Where("location = ?", f.Location)
-	}
-	if strings.EqualFold(f.Status, "checked") {
-		query = query.Where("is_checked = true")
-	} else if strings.EqualFold(f.Status, "unchecked") {
-		query = query.Where("is_checked = false")
-	}
-
-	var entries []domain.JournalEntry
-	if err := query.Order("date asc, id asc").Find(&entries).Error; err != nil {
-		return nil, err
-	}
-
-	fExcel := excelize.NewFile()
-	sheetName := "Buku Harian"
-	fExcel.SetSheetName("Sheet1", sheetName)
-
-	locTitle := f.Location
-	if locTitle == "" {
-		locTitle = "Semua Toko"
-	}
-	periodeStr := "Semua Periode"
-	if f.StartDate != "" && f.EndDate != "" {
-		periodeStr = fmt.Sprintf("%s s/d %s", f.StartDate, f.EndDate)
-	} else if f.StartDate != "" {
-		periodeStr = fmt.Sprintf("Mulai %s", f.StartDate)
-	} else if f.EndDate != "" {
-		periodeStr = fmt.Sprintf("Hingga %s", f.EndDate)
-	}
-
-	fExcel.SetCellValue(sheetName, "A1", "LAPORAN BUKU HARIAN (JURNAL UMUM)")
-	fExcel.SetCellValue(sheetName, "A2", fmt.Sprintf("Toko: %s | Periode: %s | Total Transaksi: %d", locTitle, periodeStr, len(entries)))
-
-	headers := []string{"No", "Tanggal", "No. Bukti", "Ref / Bukti", "Toko", "Kode Akun", "Nama Akun", "Keterangan", "Debet (Rp)", "Kredit (Rp)", "Markpoint"}
-	for i, h := range headers {
-		cell, _ := excelize.CoordinatesToCellName(i+1, 4)
-		fExcel.SetCellValue(sheetName, cell, h)
-	}
-
-	row := 5
-	var totalDebet, totalKredit float64
-	entryCounter := 1
-
-	for _, entry := range entries {
-		tglStr := entry.Date.Format("2006-01-02")
-		checkStr := "Belum Dicek"
-		if entry.IsChecked {
-			checkStr = "Sudah Dicek"
-		}
-
-		for itemIdx, item := range entry.Items {
-			if itemIdx == 0 {
-				fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), entryCounter)
-				fExcel.SetCellValue(sheetName, fmt.Sprintf("B%d", row), tglStr)
-				fExcel.SetCellValue(sheetName, fmt.Sprintf("C%d", row), entry.EntryNumber)
-				fExcel.SetCellValue(sheetName, fmt.Sprintf("D%d", row), entry.Reference)
-				fExcel.SetCellValue(sheetName, fmt.Sprintf("E%d", row), entry.Location)
-				fExcel.SetCellValue(sheetName, fmt.Sprintf("K%d", row), checkStr)
-			}
-
-			accCode := ""
-			accName := ""
-			if item.Account.Code != "" {
-				accCode = item.Account.Code
-				accName = item.Account.Name
-			}
-			desc := item.Description
-			if desc == "" {
-				desc = entry.Description
-			}
-
-			fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), accCode)
-			fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), accName)
-			fExcel.SetCellValue(sheetName, fmt.Sprintf("H%d", row), desc)
-			fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), item.Debet)
-			fExcel.SetCellValue(sheetName, fmt.Sprintf("J%d", row), item.Kredit)
-
-			totalDebet += item.Debet
-			totalKredit += item.Kredit
-			row++
-		}
-		entryCounter++
-	}
-
-	// Baris Total
-	fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), "TOTAL")
-	fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), totalDebet)
-	fExcel.SetCellValue(sheetName, fmt.Sprintf("J%d", row), totalKredit)
-
-	buf, err := fExcel.WriteToBuffer()
-	if err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
 func (s *AccountingService) GetJournalEntryByID(id uint) (*domain.JournalEntry, error) {
 	var entry domain.JournalEntry
 	if err := s.DB.Preload("Items.Account").First(&entry, id).Error; err != nil {
@@ -540,6 +416,7 @@ func (s *AccountingService) GetRekapitulasi(startDate, endDate, location string)
 
 		q := s.DB.Table("journal_items").
 			Joins("JOIN journal_entries ON journal_entries.id = journal_items.journal_entry_id").
+			Where("journal_items.deleted_at IS NULL AND journal_entries.deleted_at IS NULL").
 			Where("journal_items.account_id = ? AND journal_entries.date BETWEEN ? AND ?", acc.ID, startDate+" 00:00:00", endDate+" 23:59:59")
 
 		if location != "" && !strings.EqualFold(location, "Semua Toko") {
@@ -732,41 +609,6 @@ func (s *AccountingService) AutoPostSalesJournal(tx *gorm.DB, invoice string, pa
 		tx = s.DB
 	}
 
-	debetAccountName := "KAS"
-	methodUpper := strings.ToUpper(paymentMethod)
-	if strings.Contains(methodUpper, "BCA") {
-		debetAccountName = "BCA"
-	} else if strings.Contains(methodUpper, "BRI 4560") {
-		debetAccountName = "BRI 4560"
-	} else if strings.Contains(methodUpper, "BRI") {
-		debetAccountName = "BRI 5563"
-	} else if strings.Contains(methodUpper, "BNI 3815") || strings.Contains(methodUpper, "BNI") {
-		debetAccountName = "BNI 3815"
-	} else if strings.Contains(methodUpper, "MANDIRI") {
-		debetAccountName = "MANDIRI"
-	}
-
-	var debetAcc, salesAcc, ppnAcc domain.Account
-	if err := tx.Where("LOWER(name) = ?", strings.ToLower(debetAccountName)).First(&debetAcc).Error; err != nil || debetAcc.ID == 0 {
-		if err := tx.Unscoped().Where("LOWER(name) = ?", strings.ToLower(debetAccountName)).First(&debetAcc).Error; err == nil && debetAcc.DeletedAt.Valid {
-			_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", debetAcc.ID).Update("deleted_at", nil).Error
-		}
-	}
-	if err := tx.Where("LOWER(name) = ? OR code = ?", "penjualan", "4101").First(&salesAcc).Error; err != nil || salesAcc.ID == 0 {
-		if err := tx.Unscoped().Where("code = ? OR LOWER(name) = ?", "4101", "penjualan").First(&salesAcc).Error; err == nil && salesAcc.DeletedAt.Valid {
-			_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", salesAcc.ID).Update("deleted_at", nil).Error
-		}
-	}
-	if err := tx.Where("LOWER(name) = ? OR code = ?", "ppn keluaran", "2102").First(&ppnAcc).Error; err != nil || ppnAcc.ID == 0 {
-		if err := tx.Unscoped().Where("code = ? OR LOWER(name) = ?", "2102", "ppn keluaran").First(&ppnAcc).Error; err == nil && ppnAcc.DeletedAt.Valid {
-			_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", ppnAcc.ID).Update("deleted_at", nil).Error
-		}
-	}
-
-	if debetAcc.ID == 0 || salesAcc.ID == 0 {
-		return
-	}
-
 	entryNumber := fmt.Sprintf("JV-SALES-%s", invoice)
 
 	var existing domain.JournalEntry
@@ -778,34 +620,55 @@ func (s *AccountingService) AutoPostSalesJournal(tx *gorm.DB, invoice string, pa
 	if isDp && amountPaid > 0 {
 		paid = amountPaid
 	}
+	if paid <= 0 {
+		return
+	}
+
+	// Ambil rincian metode pembayaran invoice dari tabel payment_methods (mendukung single & split payment,
+	// seperti EDC - MANDIRI, Transfer - MANDIRI, maupun campuran Tunai + EDC - MANDIRI / BCA + MANDIRI).
+	var pms []domain.PaymentMethod
+	_ = tx.Where("sales_id IN (SELECT id FROM sales WHERE invoice = ? AND deleted_at IS NULL)", invoice).
+		Order("id asc").Find(&pms).Error
+
+	debetItems := s.buildSalesDebetItems(tx, pms, paymentMethod, paid)
+	if len(debetItems) == 0 {
+		return
+	}
+
+	salesAcc, _, _ := s.findOrCreateStandardAccount(tx, "4101", "PENJUALAN", "REVENUE", "KREDIT", "Pendapatan Hasil Penjualan Barang")
+	ppnAcc, _, _ := s.findOrCreateStandardAccount(tx, "2102", "PPN KELUARAN", "LIABILITY", "KREDIT", "Pajak Pertambahan Nilai Keluaran 11%")
+	if salesAcc.ID == 0 {
+		return
+	}
 
 	dppPenjualan := math.Round(paid / 1.11)
 	ppnKeluaran := paid - dppPenjualan
 
-	items := []domain.JournalItem{
-		{
-			AccountID:   debetAcc.ID,
-			Description: fmt.Sprintf("Penerimaan %s", debetAccountName),
-			Debet:       paid,
-			Kredit:      0,
-		},
-		{
+	items := make([]domain.JournalItem, 0, len(debetItems)+2)
+	items = append(items, debetItems...)
+
+	if ppnAcc.ID > 0 && ppnKeluaran > 0 {
+		items = append(items,
+			domain.JournalItem{
+				AccountID:   salesAcc.ID,
+				Description: "Pendapatan Penjualan",
+				Debet:       0,
+				Kredit:      dppPenjualan,
+			},
+			domain.JournalItem{
+				AccountID:   ppnAcc.ID,
+				Description: "PPN Keluaran (11%)",
+				Debet:       0,
+				Kredit:      ppnKeluaran,
+			},
+		)
+	} else {
+		items = append(items, domain.JournalItem{
 			AccountID:   salesAcc.ID,
 			Description: "Pendapatan Penjualan",
 			Debet:       0,
-			Kredit:      dppPenjualan,
-		},
-	}
-
-	if ppnAcc.ID > 0 && ppnKeluaran > 0 {
-		items = append(items, domain.JournalItem{
-			AccountID:   ppnAcc.ID,
-			Description: "PPN Keluaran (11%)",
-			Debet:       0,
-			Kredit:      ppnKeluaran,
+			Kredit:      paid,
 		})
-	} else {
-		items[1].Kredit = paid
 	}
 
 	loc := "Toko Utama"
@@ -942,17 +805,8 @@ func (s *AccountingService) AutoPostPurchaseJournal(tx *gorm.DB, nota string, to
 		tx = s.DB
 	}
 
-	var buyAcc, kasAcc domain.Account
-	if err := tx.Where("LOWER(name) = ? OR code = ?", "pembelian", "5102").First(&buyAcc).Error; err != nil || buyAcc.ID == 0 {
-		if err := tx.Unscoped().Where("code = ? OR LOWER(name) = ?", "5102", "pembelian").First(&buyAcc).Error; err == nil && buyAcc.DeletedAt.Valid {
-			_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", buyAcc.ID).Update("deleted_at", nil).Error
-		}
-	}
-	if err := tx.Where("LOWER(name) = ? OR code = ?", "kas", "1101").First(&kasAcc).Error; err != nil || kasAcc.ID == 0 {
-		if err := tx.Unscoped().Where("code = ? OR LOWER(name) = ?", "1101", "kas").First(&kasAcc).Error; err == nil && kasAcc.DeletedAt.Valid {
-			_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", kasAcc.ID).Update("deleted_at", nil).Error
-		}
-	}
+	buyAcc, _, _ := s.findOrCreateStandardAccount(tx, "5102", "PEMBELIAN", "EXPENSE", "DEBET", "Biaya Pembelian Stok Barang")
+	kasAcc, _, _ := s.findOrCreateStandardAccount(tx, "1101", "KAS", "ASSET", "DEBET", "Kas Tunai Toko")
 
 	if buyAcc.ID == 0 || kasAcc.ID == 0 {
 		return
@@ -1269,7 +1123,7 @@ func (s *AccountingService) EnsureStandardAccounts(tx *gorm.DB) (int, error) {
 		{Code: "1103", Name: "BRI 4560", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BRI 4560"},
 		{Code: "1104", Name: "BRI 5563", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BRI 5563"},
 		{Code: "1105", Name: "BNI 3815", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank BNI 3815"},
-		{Code: "1106", Name: "MANDIRI", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank Mandiri"},
+		{Code: "1106", Name: "MANDIRI", Type: "ASSET", NormalPosition: "DEBET", Description: "Rekening Bank Mandiri (Transfer & EDC Mandiri)"},
 		{Code: "1107", Name: "PIUTANG DAGANG", Type: "ASSET", NormalPosition: "DEBET", Description: "Piutang Usaha Pelanggan"},
 		{Code: "1108", Name: "PERSEDIAAN BARANG DAGANG", Type: "ASSET", NormalPosition: "DEBET", Description: "Persediaan Stok Produk"},
 		{Code: "2101", Name: "UTANG DAGANG", Type: "LIABILITY", NormalPosition: "KREDIT", Description: "Utang Pembelian Barang ke Supplier"},
@@ -1295,41 +1149,9 @@ func (s *AccountingService) EnsureStandardAccounts(tx *gorm.DB) (int, error) {
 
 	createdCount := 0
 	for _, acc := range standardAccounts {
-		var existing domain.Account
-		// Gunakan Unscoped() agar akun yang sebelumnya soft-deleted tetap terdeteksi
-		// dan tidak menyebabkan pelanggaran unique constraint pada index idx_accounts_code di PostgreSQL
-		err := tx.Unscoped().Where("code = ?", acc.Code).First(&existing).Error
-		if err == nil && existing.ID > 0 {
-			if existing.DeletedAt.Valid {
-				_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", existing.ID).Updates(map[string]interface{}{
-					"deleted_at":      nil,
-					"code":            acc.Code,
-					"name":            acc.Name,
-					"type":            acc.Type,
-					"normal_position": acc.NormalPosition,
-					"description":     acc.Description,
-				}).Error
-				createdCount++
-			}
-		} else {
-			var existingByName domain.Account
-			errByName := tx.Unscoped().Where("LOWER(name) = ?", strings.ToLower(acc.Name)).First(&existingByName).Error
-			if errByName == nil && existingByName.ID > 0 {
-				updates := map[string]interface{}{
-					"code":            acc.Code,
-					"type":            acc.Type,
-					"normal_position": acc.NormalPosition,
-					"description":     acc.Description,
-				}
-				if existingByName.DeletedAt.Valid {
-					updates["deleted_at"] = nil
-				}
-				_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", existingByName.ID).Updates(updates).Error
-			} else {
-				if errCreate := tx.Create(&acc).Error; errCreate == nil {
-					createdCount++
-				}
-			}
+		_, createdOrRestored, err := s.findOrCreateStandardAccount(tx, acc.Code, acc.Name, acc.Type, acc.NormalPosition, acc.Description)
+		if err == nil && createdOrRestored {
+			createdCount++
 		}
 	}
 	return createdCount, nil

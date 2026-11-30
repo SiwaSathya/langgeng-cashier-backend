@@ -337,7 +337,7 @@ func (h *AccountingHandler) ExportJournalsExcel(c *fiber.Ctx) error {
 		}
 	}
 
-	filename := fmt.Sprintf("Laporan_Buku_Harian_%s.xlsx", dateSuffix)
+	filename := fmt.Sprintf("Laporan_Akuntansi_Lengkap_%s.xlsx", dateSuffix)
 	c.Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	c.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", filename))
 

@@ -11,43 +11,13 @@ import (
 )
 
 func (s *AccountingService) findOrRestoreAccount(tx *gorm.DB, code, name, accType, normalPos, desc string) domain.Account {
-	var acc domain.Account
-	if err := tx.Where("code = ? OR LOWER(name) = ?", code, strings.ToLower(name)).First(&acc).Error; err == nil && acc.ID > 0 {
-		return acc
-	}
-	if err := tx.Unscoped().Where("code = ? OR LOWER(name) = ?", code, strings.ToLower(name)).First(&acc).Error; err == nil && acc.ID > 0 {
-		if acc.DeletedAt.Valid {
-			_ = tx.Unscoped().Model(&domain.Account{}).Where("id = ?", acc.ID).Update("deleted_at", nil).Error
-		}
-		return acc
-	}
-	acc = domain.Account{
-		Code:           code,
-		Name:           name,
-		Type:           accType,
-		NormalPosition: normalPos,
-		Description:    desc,
-	}
-	_ = tx.Create(&acc).Error
+	acc, _, _ := s.findOrCreateStandardAccount(tx, code, name, accType, normalPos, desc)
 	return acc
 }
 
 func (s *AccountingService) resolveRefundCreditAccount(tx *gorm.DB, refundMethod string) domain.Account {
-	methodUpper := strings.ToUpper(strings.TrimSpace(refundMethod))
-	switch {
-	case strings.Contains(methodUpper, "BCA"):
-		return s.findOrRestoreAccount(tx, "1102", "BCA", "ASSET", "DEBET", "Rekening Bank BCA")
-	case strings.Contains(methodUpper, "BRI 4560"):
-		return s.findOrRestoreAccount(tx, "1103", "BRI 4560", "ASSET", "DEBET", "Rekening Bank BRI 4560")
-	case strings.Contains(methodUpper, "BRI"):
-		return s.findOrRestoreAccount(tx, "1104", "BRI 5563", "ASSET", "DEBET", "Rekening Bank BRI 5563")
-	case strings.Contains(methodUpper, "BNI"):
-		return s.findOrRestoreAccount(tx, "1105", "BNI 3815", "ASSET", "DEBET", "Rekening Bank BNI 3815")
-	case strings.Contains(methodUpper, "MANDIRI"):
-		return s.findOrRestoreAccount(tx, "1106", "MANDIRI", "ASSET", "DEBET", "Rekening Bank Mandiri")
-	default:
-		return s.findOrRestoreAccount(tx, "1101", "KAS", "ASSET", "DEBET", "Kas Tunai Toko")
-	}
+	acc, _ := s.resolveCashOrBankAccount(tx, refundMethod)
+	return acc
 }
 
 // AutoPostReturJournal membukukan jurnal kontra retur penjualan yang selalu seimbang (Debet == Kredit):
