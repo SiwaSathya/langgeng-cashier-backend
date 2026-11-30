@@ -38,6 +38,20 @@ func (s *TransactionService) CreateSales(req domain.CreateTransactionRequest) (*
 		}
 	}
 
+	// Validasi khusus metode pembayaran FIF: wajib mengisi Nama Customer (field customer lain nullable/opsional)
+	isFIFPayment := strings.Contains(strings.ToUpper(req.PaymentMethod), "FIF")
+	if !isFIFPayment {
+		for _, pm := range req.PaymentMethods {
+			if strings.Contains(strings.ToUpper(pm.Type), "FIF") {
+				isFIFPayment = true
+				break
+			}
+		}
+	}
+	if isFIFPayment && strings.TrimSpace(req.Customer.Name) == "" {
+		return nil, errors.New("transaksi metode pembayaran FIF wajib mengisi nama customer")
+	}
+
 	invoice := req.Invoice
 	if invoice == "" {
 		invoice = fmt.Sprintf("PJL-%d", time.Now().UnixNano())
