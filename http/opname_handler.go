@@ -53,12 +53,22 @@ func (h *OpnameHandler) RegisterRoutes(app fiber.Router) {
 	prodGroup.Get("/:id/stock-card", h.GetStockCard)
 }
 
-// checkSuperadmin memastikan request hanya dapat diakses oleh role superadmin
+// checkSuperadmin memastikan operasi tulis/modifikasi Stock Opname hanya dapat diakses oleh role superadmin
 func checkSuperadmin(c *fiber.Ctx) error {
 	_, role := resolveUser(c)
 	normRole := strings.ReplaceAll(strings.ReplaceAll(role, "-", ""), "_", "")
 	if normRole != "superadmin" {
-		return errors.New("Akses ditolak: Fitur Stock Opname hanya dapat diakses oleh Super Admin")
+		return errors.New("Akses ditolak: Perubahan data Stock Opname hanya dapat dilakukan oleh Super Admin")
+	}
+	return nil
+}
+
+// checkOpnameReadAccess mengizinkan Super Admin dan Akuntan (mode view-only) untuk melihat data Stock Opname
+func checkOpnameReadAccess(c *fiber.Ctx) error {
+	_, role := resolveUser(c)
+	normRole := strings.ReplaceAll(strings.ReplaceAll(role, "-", ""), "_", "")
+	if normRole != "superadmin" && normRole != "akuntan" {
+		return errors.New("Akses ditolak: Data Stock Opname hanya dapat dilihat oleh Super Admin atau Akuntan")
 	}
 	return nil
 }
@@ -185,7 +195,7 @@ func (h *OpnameHandler) CreateSession(c *fiber.Ctx) error {
 
 // GET /api/stock-opnames: Menampilkan daftar sesi opname
 func (h *OpnameHandler) ListSessions(c *fiber.Ctx) error {
-	if err := checkSuperadmin(c); err != nil {
+	if err := checkOpnameReadAccess(c); err != nil {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": err.Error()})
 	}
 	location := c.Query("location")
@@ -215,7 +225,7 @@ func (h *OpnameHandler) ListSessions(c *fiber.Ctx) error {
 
 // GET /api/stock-opnames/:id: Mengambil detail satu sesi opname
 func (h *OpnameHandler) GetSession(c *fiber.Ctx) error {
-	if err := checkSuperadmin(c); err != nil {
+	if err := checkOpnameReadAccess(c); err != nil {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": err.Error()})
 	}
 	id, err := strconv.Atoi(c.Params("id"))
@@ -522,7 +532,7 @@ func (h *OpnameHandler) GetStockCard(c *fiber.Ctx) error {
 
 // LiveSession menyiarkan event live real-time (SSE) untuk sesi stock opname tertentu
 func (h *OpnameHandler) LiveSession(c *fiber.Ctx) error {
-	if err := checkSuperadmin(c); err != nil {
+	if err := checkOpnameReadAccess(c); err != nil {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": err.Error()})
 	}
 	sessionIDStr := c.Params("id")
@@ -577,7 +587,7 @@ func (h *OpnameHandler) LiveSession(c *fiber.Ctx) error {
 
 // LiveGlobal menyiarkan event global (seperti pembuatan sesi baru atau perubahan status dokumen)
 func (h *OpnameHandler) LiveGlobal(c *fiber.Ctx) error {
-	if err := checkSuperadmin(c); err != nil {
+	if err := checkOpnameReadAccess(c); err != nil {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": err.Error()})
 	}
 	c.Set("Content-Type", "text/event-stream")

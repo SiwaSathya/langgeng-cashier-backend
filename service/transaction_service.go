@@ -439,6 +439,11 @@ func applySalesFilters(query *gorm.DB, f domain.SalesFilter) *gorm.DB {
 		query = query.Where("created_at <= ?", f.EndDate+" 23:59:59")
 	}
 
+	// 1b. Filter ID Transaksi exact (menampilkan seluruh item dalam invoice yang sama)
+	if f.ID > 0 {
+		query = query.Where("sales.id = ? OR sales.invoice = (SELECT s_id.invoice FROM sales s_id WHERE s_id.id = ? AND s_id.deleted_at IS NULL LIMIT 1)", f.ID, f.ID)
+	}
+
 	// 2. Filter No. Invoice
 	if f.Invoice != "" {
 		query = query.Where("LOWER(invoice) LIKE ?", "%"+strings.ToLower(strings.TrimSpace(f.Invoice))+"%")

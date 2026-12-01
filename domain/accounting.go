@@ -123,6 +123,9 @@ type JournalEntry struct {
 	CostCenter       string        `gorm:"size:100;index" json:"cost_center"`
 	Shift            *uint         `gorm:"index;default:null" json:"shift"` // Shift Kasir (1, 2, dst; NULL = Belum Tutup / Non-Shift)
 	SourceLabel      string        `gorm:"-" json:"source_label"`           // Label sumber transaksi (Penjualan POS, Pengeluaran Kas, dll.)
+	SourceType       string        `gorm:"-" json:"source_type,omitempty"`  // Tipe sumber untuk navigasi Jump To (sales, expense, purchase, retur, opname, dll.)
+	SourceID         string        `gorm:"-" json:"source_id,omitempty"`    // ID primary key data sumber di database
+	SourceRef        string        `gorm:"-" json:"source_ref,omitempty"`   // Nomor referensi / invoice / nota sumber
 	Status           string        `gorm:"size:20;default:'POSTED';index" json:"status"`      // DRAFT, POSTED, VOIDED
 	EntryType        string        `gorm:"size:30;default:'GENERAL';index" json:"entry_type"` // GENERAL, ADJUSTMENT, OPENING_BALANCE, REVERSING, CLOSING, AUTO_SALES, AUTO_PURCHASE, AUTO_EXPENSE, AUTO_RETUR, AUTO_PELUNASAN
 	IsChecked        bool          `gorm:"default:false;index" json:"is_checked"`

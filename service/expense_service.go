@@ -68,12 +68,15 @@ func (s *ExpenseService) CreateExpense(expense *domain.Expense) error {
 	})
 }
 
-func (s *ExpenseService) GetAll(page, limit int, search, location, shiftStr, shiftStatus, startDate, endDate string) ([]domain.Expense, int64, error) {
+func (s *ExpenseService) GetAll(page, limit int, search, location, shiftStr, shiftStatus, startDate, endDate string, idFilter ...uint) ([]domain.Expense, int64, error) {
 	var expenses []domain.Expense
 	var total int64
 	offset := (page - 1) * limit
 
 	query := s.DB.Model(&domain.Expense{}).Preload("User")
+	if len(idFilter) > 0 && idFilter[0] > 0 {
+		query = query.Where("id = ?", idFilter[0])
+	}
 
 	search = strings.TrimSpace(search)
 	if search != "" {

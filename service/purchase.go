@@ -149,7 +149,7 @@ func (s *PurchaseService) CreateBatch(req domain.CreatePurchaseBatchRequest) err
 }
 
 // GetAll mengambil data purchase dengan pagination berbasis 10 GRUP per halaman
-func (s *PurchaseService) GetAll(page, limit int, groupBy, search, location string) ([]domain.PurchaseTransactionGroup, int64, error) {
+func (s *PurchaseService) GetAll(page, limit int, groupBy, search, location string, idFilter ...uint) ([]domain.PurchaseTransactionGroup, int64, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -163,6 +163,19 @@ func (s *PurchaseService) GetAll(page, limit int, groupBy, search, location stri
 		Preload("Supplier").
 		Preload("User").
 		Order("tanggal desc, id desc")
+
+	if len(idFilter) > 0 && idFilter[0] > 0 {
+		var target domain.Purchase
+		if err := s.DB.Select("id, nota").Where("id = ?", idFilter[0]).First(&target).Error; err == nil {
+			if strings.TrimSpace(target.Nota) != "" {
+				query = query.Where("purchases.nota = ?", target.Nota)
+			} else {
+				query = query.Where("purchases.id = ?", target.ID)
+			}
+		} else {
+			query = query.Where("purchases.id = ?", idFilter[0])
+		}
+	}
 
 	if search != "" {
 		query = query.Joins("LEFT JOIN products ON products.id = purchases.product_id").

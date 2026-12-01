@@ -159,6 +159,7 @@ type SalesFilter struct {
 	UserLocation  string `query:"user_location"`
 	Page          int    `query:"page"`
 	Limit         int    `query:"limit"`
+	ID            uint   `query:"id"`
 	Invoice       string `query:"invoice"`
 	Status        string `query:"status"`
 	Shift         uint   `query:"shift"`

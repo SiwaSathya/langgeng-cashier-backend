@@ -43,33 +43,42 @@ func TestOpnameSuperAdminAuthorizationHTTP(t *testing.T) {
 	app := fiber.New()
 	handler.RegisterRoutes(app)
 
-	blockedRoles := []string{"", "kasir", "super-kasir", "admin", "akuntan"}
-	endpoints := []struct {
+	blockedAllRoles := []string{"", "kasir", "super-kasir", "admin"}
+	readEndpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{"GET", "/api/stock-opnames", ""},
+		{"GET", "/api/stock-opnames/1", ""},
+	}
+	writeEndpoints := []struct {
 		method string
 		path   string
 		body   string
 	}{
 		{"POST", "/api/stock-opnames", `{"location":"Toko Utama"}`},
-		{"GET", "/api/stock-opnames", ""},
 		{"GET", "/api/stock-opnames/sync-global-preview", ""},
 		{"POST", "/api/stock-opnames/sync-global-stock", `{}`},
-		{"GET", "/api/stock-opnames/1", ""},
 		{"PUT", "/api/stock-opnames/1/items/1", `{"physical_qty":1}`},
+		{"POST", "/api/stock-opnames/1/sync-products", `{}`},
 		{"POST", "/api/stock-opnames/1/upload-photo", ""},
 		{"POST", "/api/stock-opnames/1/submit", `{}`},
+		{"POST", "/api/stock-opnames/1/reopen-draft", `{}`},
 		{"POST", "/api/stock-opnames/1/approve", `{}`},
 		{"POST", "/api/stock-opnames/1/cancel", `{}`},
 	}
 
-	for _, role := range blockedRoles {
-		for _, ep := range endpoints {
-			var reqBody *strings.Reader
-			if ep.body != "" {
-				reqBody = strings.NewReader(ep.body)
-			} else {
-				reqBody = strings.NewReader("")
-			}
-			req := httptest.NewRequest(ep.method, ep.path, reqBody)
+	allEndpoints := append(append([]struct {
+		method string
+		path   string
+		body   string
+	}{}, readEndpoints...), writeEndpoints...)
+
+	// 1. Role tanpa akses (anonymous, kasir, super-kasir, admin) wajib ditolak 403 di seluruh endpoint
+	for _, role := range blockedAllRoles {
+		for _, ep := range allEndpoints {
+			req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
 			if ep.body != "" {
 				req.Header.Set("Content-Type", "application/json")
 			}
@@ -87,7 +96,44 @@ func TestOpnameSuperAdminAuthorizationHTTP(t *testing.T) {
 		}
 	}
 
-	// Super Admin harus diperbolehkan mengakses endpoint opname (tidak mendapat 403)
+	// 2. Role Akuntan: WAJIB view-only (boleh GET daftar/detail opname, WAJIB 403 di semua endpoint create/edit/sync/approve/cancel)
+	akuntanToken := makeTestJWT("TEST-AKUNTAN", "akuntan")
+	reqAkuntanList := httptest.NewRequest("GET", "/api/stock-opnames", nil)
+	reqAkuntanList.Header.Set("Authorization", "Bearer "+akuntanToken)
+	respAkuntanList, err := app.Test(reqAkuntanList, 10000)
+	if err != nil {
+		t.Fatalf("akuntan GET /api/stock-opnames failed: %v", err)
+	}
+	if respAkuntanList.StatusCode != fiber.StatusOK {
+		t.Errorf("akuntan GET /api/stock-opnames expected 200 OK (view-only), got %d", respAkuntanList.StatusCode)
+	}
+
+	reqAkuntanDetail := httptest.NewRequest("GET", "/api/stock-opnames/99999999", nil)
+	reqAkuntanDetail.Header.Set("Authorization", "Bearer "+akuntanToken)
+	respAkuntanDetail, err := app.Test(reqAkuntanDetail, 10000)
+	if err != nil {
+		t.Fatalf("akuntan GET /api/stock-opnames/:id failed: %v", err)
+	}
+	if respAkuntanDetail.StatusCode == fiber.StatusForbidden {
+		t.Errorf("akuntan GET /api/stock-opnames/:id should not get 403 Forbidden (view-only allowed)")
+	}
+
+	for _, ep := range writeEndpoints {
+		req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+		if ep.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+akuntanToken)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("akuntan request %s %s failed: %v", ep.method, ep.path, err)
+		}
+		if resp.StatusCode != fiber.StatusForbidden {
+			t.Errorf("akuntan (view-only) on %s %s expected HTTP 403 Forbidden, got %d", ep.method, ep.path, resp.StatusCode)
+		}
+	}
+
+	// 3. Super Admin harus diperbolehkan mengakses endpoint opname penuh
 	superToken := makeTestJWT("TEST-SUPER", "superadmin")
 	reqList := httptest.NewRequest("GET", "/api/stock-opnames", nil)
 	reqList.Header.Set("Authorization", "Bearer "+superToken)

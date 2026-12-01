@@ -330,6 +330,13 @@ func (h *TransactionHandler) GetSales(c *fiber.Ctx) error {
 	if filter.UserLocation == "" {
 		filter.UserLocation = c.Query("user_location")
 	}
+	if filter.ID == 0 {
+		if idVal := strings.TrimSpace(c.Query("id")); idVal != "" {
+			if parsedID, err := strconv.ParseUint(idVal, 10, 64); err == nil {
+				filter.ID = uint(parsedID)
+			}
+		}
+	}
 	if filter.Invoice == "" {
 		filter.Invoice = c.Query("invoice")
 	}

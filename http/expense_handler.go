@@ -138,6 +138,12 @@ func (h *ExpenseHandler) GetAll(c *fiber.Ctx) error {
 	shiftStatus := c.Query("shift_status", "")
 	startDate := strings.TrimSpace(c.Query("start_date", ""))
 	endDate := strings.TrimSpace(c.Query("end_date", ""))
+	var idFilter uint
+	if idStr := strings.TrimSpace(c.Query("id", "")); idStr != "" {
+		if parsedID, err := strconv.ParseUint(idStr, 10, 64); err == nil {
+			idFilter = uint(parsedID)
+		}
+	}
 
 	// Otorisasi filter lokasi & rentang tanggal berbasis JWT:
 	// - Superadmin, Admin, dan Akuntan bebas melihat pengeluaran semua toko (Ketiganya) atau salah satu dari 3 toko.
@@ -159,7 +165,7 @@ func (h *ExpenseHandler) GetAll(c *fiber.Ctx) error {
 		}
 	}
 
-	expenses, total, err := h.Service.GetAll(page, limit, search, location, shift, shiftStatus, startDate, endDate)
+	expenses, total, err := h.Service.GetAll(page, limit, search, location, shift, shiftStatus, startDate, endDate, idFilter)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"status": "error", "message": err.Error()})
 	}

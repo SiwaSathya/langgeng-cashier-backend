@@ -5,6 +5,7 @@ import (
 	"backend-cashier/service"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -71,8 +72,14 @@ func (h *PurchaseHandler) GetAll(c *fiber.Ctx) error {
 	groupBy := c.Query("group_by", "nota")
 	search := c.Query("search", "")
 	location := c.Query("location", "")
+	var idFilter uint
+	if idStr := strings.TrimSpace(c.Query("id", "")); idStr != "" {
+		if parsedID, err := strconv.ParseUint(idStr, 10, 64); err == nil {
+			idFilter = uint(parsedID)
+		}
+	}
 
-	results, totalGroups, err := h.Service.GetAll(page, limit, groupBy, search, location)
+	results, totalGroups, err := h.Service.GetAll(page, limit, groupBy, search, location, idFilter)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"status":  "error",

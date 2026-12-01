@@ -665,7 +665,7 @@ func (s *AccountingService) GetAllJournalEntries(f domain.JournalFilter) ([]doma
 
 	err := query.Order("date desc, id desc").Limit(limit).Offset(offset).Find(&entries).Error
 	if err == nil {
-		populateJournalSourceLabels(entries)
+		populateJournalSourceLinks(s.DB, entries)
 	}
 	return entries, total, err
 }
@@ -676,7 +676,9 @@ func (s *AccountingService) GetJournalEntryByID(id uint) (*domain.JournalEntry, 
 	if err := s.DB.Preload("Items.Account").First(&entry, id).Error; err != nil {
 		return nil, errors.New("jurnal transaksi tidak ditemukan")
 	}
-	entry.SourceLabel = ResolveJournalSourceLabel(entry.EntryType, entry.EntryNumber, entry.IsManual)
+	single := []domain.JournalEntry{entry}
+	populateJournalSourceLinks(s.DB, single)
+	entry = single[0]
 	return &entry, nil
 }
 
