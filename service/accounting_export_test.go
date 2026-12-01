@@ -242,3 +242,58 @@ func TestExportAccountingExcelMultiSheet(t *testing.T) {
 		t.Errorf("sheet Neraca tidak memuat ringkasan ASET dan LIABILITAS")
 	}
 }
+
+func TestExportAccountingExcelSelectiveSheets(t *testing.T) {
+	setupFeatureTestDB(t)
+	database := db.Postgres.DB
+	accountingSvc := service.NewAccountingService(database)
+
+	if _, err := accountingSvc.EnsureStandardAccounts(database); err != nil {
+		t.Fatalf("gagal memastikan akun standar: %v", err)
+	}
+
+	// 1. Export 1 sheet saja (Buku Besar) tanpa Buku Harian -> Sheet1 tidak boleh tersisa
+	singleBytes, err := accountingSvc.ExportJournalsExcel(domain.JournalFilter{
+		StartDate: "2026-11-01",
+		EndDate:   "2026-11-30",
+		Sheets:    "buku_besar",
+	})
+	if err != nil {
+		t.Fatalf("ExportJournalsExcel single sheet gagal: %v", err)
+	}
+	wb1, err := excelize.OpenReader(bytes.NewReader(singleBytes))
+	if err != nil {
+		t.Fatalf("gagal buka workbook single sheet: %v", err)
+	}
+	defer wb1.Close()
+	list1 := wb1.GetSheetList()
+	if len(list1) != 1 || list1[0] != "Buku Besar" {
+		t.Fatalf("expected exactly [Buku Besar], got %v", list1)
+	}
+
+	// 2. Export 2 sheet pilihan (Buku Harian + Laba Rugi)
+	multiBytes, err := accountingSvc.ExportJournalsExcel(domain.JournalFilter{
+		StartDate: "2026-11-01",
+		EndDate:   "2026-11-30",
+		Sheets:    "laba_rugi,buku_harian",
+	})
+	if err != nil {
+		t.Fatalf("ExportJournalsExcel multi sheet gagal: %v", err)
+	}
+	wb2, err := excelize.OpenReader(bytes.NewReader(multiBytes))
+	if err != nil {
+		t.Fatalf("gagal buka workbook multi sheet: %v", err)
+	}
+	defer wb2.Close()
+	list2 := wb2.GetSheetList()
+	if len(list2) != 2 || list2[0] != "Buku Harian" || list2[1] != "Laba Rugi" {
+		t.Fatalf("expected [Buku Harian, Laba Rugi], got %v", list2)
+	}
+
+	// 3. Daftar sheet tidak valid harus error
+	if _, err := accountingSvc.ExportJournalsExcel(domain.JournalFilter{
+		Sheets: "sheet_tidak_ada",
+	}); err == nil {
+		t.Fatalf("expected error for invalid sheets list, got nil")
+	}
+}

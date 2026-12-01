@@ -205,6 +205,8 @@ func (s *ExpenseService) CloseShiftByID(identifier string, shift uint) error {
 		if err := tx.Model(&expense).Update("shift", shift).Error; err != nil {
 			return fmt.Errorf("gagal menutup shift pengeluaran: %w", err)
 		}
+		sh := shift
+		_ = SyncJournalShiftForExpenseIDsTx(tx, []uint{expense.ID}, &sh)
 		return nil
 	})
 }
@@ -238,6 +240,8 @@ func (s *ExpenseService) CloseShiftBulk(ids []uint, shift uint) (int64, error) {
 			return fmt.Errorf("gagal menutup shift pengeluaran: %w", res.Error)
 		}
 		affectedCount = res.RowsAffected
+		sh := shift
+		_ = SyncJournalShiftForExpenseIDsTx(tx, cleanIDs, &sh)
 		return nil
 	})
 
@@ -266,6 +270,7 @@ func (s *ExpenseService) UndoShiftByID(identifier string) error {
 		if err := tx.Model(&expense).Update("shift", gorm.Expr("NULL")).Error; err != nil {
 			return fmt.Errorf("gagal membatalkan shift pengeluaran: %w", err)
 		}
+		_ = SyncJournalShiftForExpenseIDsTx(tx, []uint{expense.ID}, nil)
 		return nil
 	})
 }

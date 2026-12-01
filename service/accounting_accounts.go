@@ -618,6 +618,7 @@ func (s *AccountingService) AutoPostPelunasanJournal(
 			})
 		}
 
+		pelShift := lookupPelunasanShift(tx, invoice)
 		now := time.Now()
 		uuidPart := strings.ToUpper(strings.ReplaceAll(uuid.New().String(), "-", "")[:6])
 		pelEntry := domain.JournalEntry{
@@ -626,6 +627,7 @@ func (s *AccountingService) AutoPostPelunasanJournal(
 			Description: fmt.Sprintf("PELUNASAN NOTA %s (%s)", invoice, fallbackMethod),
 			Reference:   invoice,
 			Location:    loc,
+			Shift:       pelShift,
 			Status:      "POSTED",
 			EntryType:   "AUTO_PELUNASAN",
 			IsManual:    false,

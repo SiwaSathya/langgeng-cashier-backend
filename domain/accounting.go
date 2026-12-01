@@ -121,6 +121,8 @@ type JournalEntry struct {
 	Reference        string        `gorm:"size:100;index" json:"reference"` // No Nota, No Invoice, No Voucher
 	Location         string        `gorm:"size:100;index" json:"location"`  // Cabang / Toko
 	CostCenter       string        `gorm:"size:100;index" json:"cost_center"`
+	Shift            *uint         `gorm:"index;default:null" json:"shift"` // Shift Kasir (1, 2, dst; NULL = Belum Tutup / Non-Shift)
+	SourceLabel      string        `gorm:"-" json:"source_label"`           // Label sumber transaksi (Penjualan POS, Pengeluaran Kas, dll.)
 	Status           string        `gorm:"size:20;default:'POSTED';index" json:"status"`      // DRAFT, POSTED, VOIDED
 	EntryType        string        `gorm:"size:30;default:'GENERAL';index" json:"entry_type"` // GENERAL, ADJUSTMENT, OPENING_BALANCE, REVERSING, CLOSING, AUTO_SALES, AUTO_PURCHASE, AUTO_EXPENSE, AUTO_RETUR, AUTO_PELUNASAN
 	IsChecked        bool          `gorm:"default:false;index" json:"is_checked"`
@@ -169,6 +171,7 @@ type CreateJournalRequest struct {
 	Reference   string               `json:"reference"`
 	Location    string               `json:"location"`
 	CostCenter  string               `json:"cost_center"`
+	Shift       *uint                `json:"shift"`      // Opsional: Shift 1 / Shift 2
 	Status      string               `json:"status"`     // "DRAFT" atau "POSTED" (default "POSTED")
 	EntryType   string               `json:"entry_type"` // "GENERAL", "ADJUSTMENT", dll.
 	Items       []JournalItemRequest `json:"items"`
@@ -201,10 +204,13 @@ type JournalFilter struct {
 	Search        string `query:"search"`
 	Location      string `query:"location"`
 	CostCenter    string `query:"cost_center"`
+	Shift         string `query:"shift"`          // "1", "2", "unclosed", atau kosong untuk semua
 	Status        string `query:"status"`         // "checked", "unchecked", or empty for all (markpoint)
 	JournalStatus string `query:"journal_status"` // "DRAFT", "POSTED", "VOIDED", or empty for all
 	EntryType     string `query:"entry_type"`
-	Source        string `query:"source"` // "manual", "auto", atau kosong untuk semua
+	Source        string `query:"source"`     // "manual", "auto", atau kosong untuk semua
+	AccountID     uint   `query:"account_id"` // Opsional: filter 1 akun tertentu untuk export Buku Besar
+	Sheets        string `query:"sheets"`     // Opsional: daftar sheet dipisahkan koma (buku_harian,rekapitulasi,buku_besar,bagan_akun,piutang,laba_rugi,neraca)
 	Page          int    `query:"page"`
 	Limit         int    `query:"limit"`
 }
@@ -237,6 +243,11 @@ type LedgerTransactionItem struct {
 	Status      string    `json:"status"`
 	Description string    `json:"description"`
 	Reference   string    `json:"reference"`
+	Shift       *uint     `json:"shift"`
+	EntryType   string    `json:"entry_type"`
+	IsManual    bool      `json:"is_manual"`
+	SourceLabel string    `json:"source_label"`
+	Location    string    `json:"location"`
 	Debet       float64   `json:"debet"`
 	Kredit      float64   `json:"kredit"`
 	Balance     float64   `json:"balance"`

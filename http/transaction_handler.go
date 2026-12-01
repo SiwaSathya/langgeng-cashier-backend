@@ -89,6 +89,7 @@ func (h *TransactionHandler) RegisterRoutes(app *fiber.App) {
 	api.Post("/sales", h.CreateSales)
 	api.Get("/sales", h.GetSales)
 	api.Get("/sales/live", h.LiveSales)
+	api.Get("/sales/export-excel", h.ExportSalesExcel)
 
 	api.Post("/expenditure", h.CreateExpenditure)
 	api.Get("/expenditure", h.GetExpenditure)
@@ -1067,4 +1068,133 @@ func (h *TransactionHandler) CloseShiftBulk(c *fiber.Ctx) error {
 		"shift":          req.Shift,
 		"invoices":       req.Invoices,
 	})
+}
+
+// ExportSalesExcel mengekspor Riwayat Transaksi Penjualan ke file Excel (.xlsx) multi-sheet untuk tim akuntansi.
+// Hak akses ketat: HANYA role superadmin dan akuntan.
+func (h *TransactionHandler) ExportSalesExcel(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"error": "Otentikasi diperlukan untuk mengekspor laporan penjualan: " + errAuth.Error(),
+		})
+	}
+	if strings.TrimSpace(actor.Role) == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"error": "Otentikasi diperlukan: silakan login terlebih dahulu",
+		})
+	}
+
+	normRole := NormalizeUserRole(actor.Role)
+	if normRole != "superadmin" && normRole != "akuntan" {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: Export Excel Riwayat Transaksi hanya diperbolehkan untuk role Super Admin dan Akuntan",
+		})
+	}
+
+	var filter domain.SalesFilter
+	if err := c.QueryParser(&filter); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "Parameter filter export tidak valid",
+		})
+	}
+
+	if filter.StartDate == "" {
+		filter.StartDate = strings.TrimSpace(c.Query("start_date"))
+	}
+	if filter.EndDate == "" {
+		filter.EndDate = strings.TrimSpace(c.Query("end_date"))
+	}
+	if filter.StartDate != "" && filter.EndDate == "" {
+		filter.EndDate = filter.StartDate
+	} else if filter.StartDate == "" && filter.EndDate != "" {
+		filter.StartDate = filter.EndDate
+	}
+	if filter.Location == "" {
+		filter.Location = strings.TrimSpace(c.Query("location"))
+	}
+	if filter.Status == "" {
+		filter.Status = strings.TrimSpace(c.Query("status"))
+	}
+	if filter.Method == "" {
+		filter.Method = strings.TrimSpace(c.Query("method"))
+	}
+	if filter.ShiftStatus == "" {
+		filter.ShiftStatus = strings.TrimSpace(c.Query("shift_status"))
+	}
+	if sVal := strings.TrimSpace(c.Query("shift")); sVal != "" {
+		if sVal == "unclosed" || sVal == "open" || sVal == "belum" {
+			filter.ShiftStatus = "unclosed"
+			filter.Shift = 0
+		} else if filter.Shift == 0 {
+			if sInt, err := strconv.Atoi(sVal); err == nil && sInt > 0 {
+				filter.Shift = uint(sInt)
+			}
+		}
+	}
+	if filter.Search == "" {
+		filter.Search = strings.TrimSpace(c.Query("search"))
+	}
+	if filter.ProductSearch == "" {
+		filter.ProductSearch = strings.TrimSpace(c.Query("product_search"))
+	}
+	if filter.Member == "" {
+		filter.Member = strings.TrimSpace(c.Query("member"))
+	}
+	if filter.Invoice == "" {
+		filter.Invoice = strings.TrimSpace(c.Query("invoice"))
+	}
+	if filter.Kasir == "" {
+		filter.Kasir = strings.TrimSpace(c.Query("kasir"))
+	}
+
+	// Superadmin & Akuntan boleh melihat semua lokasi atau lokasi yang dipilih secara eksplisit
+	filter.UserLocation = ""
+
+	actorName := strings.TrimSpace(actor.Name)
+	if actorName == "" {
+		actorName = "User"
+	}
+	exportedBy := fmt.Sprintf("%s (%s)", actorName, strings.ToUpper(normRole))
+
+	fileBytes, err := h.Service.ExportSalesExcel(filter, exportedBy)
+	if err != nil {
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "format") || strings.Contains(errLower, "tidak boleh melebihi") || strings.Contains(errLower, "tidak boleh lebih besar") {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	sanitizePart := func(s string) string {
+		s = strings.TrimSpace(s)
+		var b strings.Builder
+		for _, r := range s {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				b.WriteRune(r)
+			} else if r == ' ' {
+				b.WriteRune('_')
+			}
+		}
+		return b.String()
+	}
+
+	periodSlug := "Semua_Periode"
+	if filter.StartDate != "" && filter.EndDate != "" {
+		if filter.StartDate == filter.EndDate {
+			periodSlug = sanitizePart(filter.StartDate)
+		} else {
+			periodSlug = sanitizePart(filter.StartDate) + "_sd_" + sanitizePart(filter.EndDate)
+		}
+	}
+	locSlug := ""
+	if filter.Location != "" && !strings.EqualFold(filter.Location, "Semua Toko") && !strings.EqualFold(filter.Location, "All") {
+		locSlug = "_" + sanitizePart(filter.Location)
+	}
+	filename := fmt.Sprintf("Laporan_Riwayat_Penjualan_%s%s.xlsx", periodSlug, locSlug)
+
+	c.Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	c.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Set("Cache-Control", "no-store")
+	return c.Send(fileBytes)
 }

@@ -340,6 +340,9 @@ func (h *AccountingHandler) GetAllJournals(c *fiber.Ctx) error {
 	if err := c.QueryParser(&filter); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Parameter query tidak valid"})
 	}
+	if filter.Shift == "" {
+		filter.Shift = strings.TrimSpace(c.Query("shift"))
+	}
 	if filter.Page < 1 {
 		filter.Page = 1
 	}
@@ -698,9 +701,10 @@ func (h *AccountingHandler) GetGeneralLedger(c *fiber.Ctx) error {
 	startDate := c.Query("start_date")
 	endDate := c.Query("end_date")
 	location := c.Query("location")
+	shift := strings.TrimSpace(c.Query("shift"))
 	accountID, _ := strconv.Atoi(c.Query("account_id", "0"))
 
-	cards, err := h.Service.GetGeneralLedger(uint(accountID), startDate, endDate, location)
+	cards, err := h.Service.GetGeneralLedger(uint(accountID), startDate, endDate, location, shift)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{
 			"error": err.Error(),
@@ -715,9 +719,18 @@ func (h *AccountingHandler) ExportJournalsExcel(c *fiber.Ctx) error {
 	if err := c.QueryParser(&filter); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Parameter filter tidak valid"})
 	}
+	if filter.Shift == "" {
+		filter.Shift = strings.TrimSpace(c.Query("shift"))
+	}
+	if filter.Sheets == "" {
+		filter.Sheets = strings.TrimSpace(c.Query("sheets"))
+	}
 
 	fileBytes, err := h.Service.ExportJournalsExcel(filter)
 	if err != nil {
+		if strings.Contains(err.Error(), "minimal pilih 1 sheet") {
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+		}
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 

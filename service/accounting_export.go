@@ -104,31 +104,46 @@ func (s *AccountingService) ExportJournalsExcel(f domain.JournalFilter) ([]byte,
 		num:        numStyle,
 	}
 
-	if err := s.writeBukuHarianSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
-		return nil, err
-	}
-	if err := s.writeRekapitulasiSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
-		return nil, err
-	}
-	if err := s.writeBukuBesarSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
-		return nil, err
-	}
-	if err := s.writeCOASheet(fExcel, locTitle, styles); err != nil {
-		return nil, err
-	}
-	if err := s.writePiutangSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
-		return nil, err
-	}
-	if err := s.writeIncomeStatementSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
-		return nil, err
-	}
-	if err := s.writeBalanceSheetSheet(fExcel, f, locTitle, styles); err != nil {
+	selectedSheets, err := parseSelectedExportSheets(f.Sheets)
+	if err != nil {
 		return nil, err
 	}
 
-	if idx, err := fExcel.GetSheetIndex("Buku Harian"); err == nil && idx >= 0 {
-		fExcel.SetActiveSheet(idx)
+	for _, key := range selectedSheets {
+		switch key {
+		case "buku_harian":
+			if err := s.writeBukuHarianSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
+				return nil, err
+			}
+		case "rekapitulasi":
+			if err := s.writeRekapitulasiSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
+				return nil, err
+			}
+		case "buku_besar":
+			if err := s.writeBukuBesarSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
+				return nil, err
+			}
+		case "bagan_akun":
+			if err := s.writeCOASheet(fExcel, locTitle, styles); err != nil {
+				return nil, err
+			}
+		case "piutang":
+			if err := s.writePiutangSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
+				return nil, err
+			}
+		case "laba_rugi":
+			if err := s.writeIncomeStatementSheet(fExcel, f, locTitle, periodeStr, styles); err != nil {
+				return nil, err
+			}
+		case "neraca":
+			if err := s.writeBalanceSheetSheet(fExcel, f, locTitle, styles); err != nil {
+				return nil, err
+			}
+		}
 	}
+
+	_ = fExcel.DeleteSheet("Sheet1")
+	fExcel.SetActiveSheet(0)
 
 	buf, err := fExcel.WriteToBuffer()
 	if err != nil {
@@ -148,8 +163,11 @@ type excelExportStyles struct {
 }
 
 func (s *AccountingService) writeBukuHarianSheet(fExcel *excelize.File, f domain.JournalFilter, locTitle, periodeStr string, st excelExportStyles) error {
+	s.EnsureJournalShiftsSynced()
 	sheetName := "Buku Harian"
-	_ = fExcel.SetSheetName("Sheet1", sheetName)
+	if _, err := fExcel.NewSheet(sheetName); err != nil {
+		return err
+	}
 
 	query := s.DB.Model(&domain.JournalEntry{}).Preload("Items.Account")
 	if f.StartDate != "" && f.EndDate != "" {
@@ -179,23 +197,34 @@ func (s *AccountingService) writeBukuHarianSheet(fExcel *excelize.File, f domain
 	} else if strings.EqualFold(f.Source, "auto") {
 		query = query.Where("is_manual = false")
 	}
+	query = applyJournalShiftFilter(query, f.Shift)
 
 	var entries []domain.JournalEntry
 	if err := query.Order("date asc, id asc").Find(&entries).Error; err != nil {
 		return err
 	}
+	populateJournalSourceLabels(entries)
+
+	shiftTitle := "Semua Shift"
+	if strings.TrimSpace(f.Shift) != "" {
+		if strings.EqualFold(strings.TrimSpace(f.Shift), "unclosed") || strings.EqualFold(strings.TrimSpace(f.Shift), "none") {
+			shiftTitle = "Belum Tutup / Non-Shift"
+		} else {
+			shiftTitle = "Shift " + strings.TrimSpace(f.Shift)
+		}
+	}
 
 	_ = fExcel.SetCellValue(sheetName, "A1", "LAPORAN BUKU HARIAN (JURNAL UMUM)")
 	_ = fExcel.SetCellStyle(sheetName, "A1", "A1", st.title)
-	_ = fExcel.SetCellValue(sheetName, "A2", fmt.Sprintf("Toko: %s | Periode: %s | Total Transaksi: %d", locTitle, periodeStr, len(entries)))
+	_ = fExcel.SetCellValue(sheetName, "A2", fmt.Sprintf("Toko: %s | Shift: %s | Periode: %s | Total Transaksi: %d", locTitle, shiftTitle, periodeStr, len(entries)))
 	_ = fExcel.SetCellStyle(sheetName, "A2", "A2", st.subtitle)
 
-	headers := []string{"No", "Tanggal", "No. Bukti", "Ref / Bukti", "Toko", "Kode Akun", "Nama Akun", "Keterangan", "Debet (Rp)", "Kredit (Rp)", "Sumber", "Status Jurnal", "Markpoint"}
+	headers := []string{"No", "Tanggal", "No. Bukti", "Ref / Bukti", "Toko", "Shift", "Sumber Transaksi", "Kode Akun", "Nama Akun", "Keterangan", "Debet (Rp)", "Kredit (Rp)", "Mode Input", "Status Jurnal", "Markpoint"}
 	for i, h := range headers {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 4)
 		_ = fExcel.SetCellValue(sheetName, cell, h)
 	}
-	_ = fExcel.SetCellStyle(sheetName, "A4", "M4", st.header)
+	_ = fExcel.SetCellStyle(sheetName, "A4", "O4", st.header)
 	_ = fExcel.SetRowHeight(sheetName, 4, 24)
 
 	row := 5
@@ -208,10 +237,12 @@ func (s *AccountingService) writeBukuHarianSheet(fExcel *excelize.File, f domain
 		if entry.IsChecked {
 			checkStr = "Sudah Dicek"
 		}
-		sourceStr := "Otomatis"
+		modeStr := "Otomatis"
 		if entry.IsManual {
-			sourceStr = "Manual"
+			modeStr = "Manual"
 		}
+		shiftStr := FormatJournalShiftLabel(entry.Shift, entry.EntryType, entry.EntryNumber, entry.IsManual)
+		sourceLabel := entry.SourceLabel
 		jStatus := entry.Status
 		if jStatus == "" {
 			jStatus = "POSTED"
@@ -224,9 +255,9 @@ func (s *AccountingService) writeBukuHarianSheet(fExcel *excelize.File, f domain
 				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("C%d", row), entry.EntryNumber)
 				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("D%d", row), entry.Reference)
 				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("E%d", row), entry.Location)
-				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("K%d", row), sourceStr)
-				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("L%d", row), jStatus)
-				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("M%d", row), checkStr)
+				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("M%d", row), modeStr)
+				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("N%d", row), jStatus)
+				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("O%d", row), checkStr)
 			}
 
 			accCode := ""
@@ -240,12 +271,18 @@ func (s *AccountingService) writeBukuHarianSheet(fExcel *excelize.File, f domain
 				desc = entry.Description
 			}
 
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), accCode)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), accName)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("H%d", row), desc)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), item.Debet)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("J%d", row), item.Kredit)
-			_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("I%d", row), fmt.Sprintf("J%d", row), st.num)
+			isKasLine := accCode == "1101" || strings.EqualFold(item.Account.CashFlowCategory, "CASH") || strings.Contains(strings.ToUpper(accName), "KAS")
+			if itemIdx == 0 || isKasLine {
+				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), shiftStr)
+				_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), sourceLabel)
+			}
+
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("H%d", row), accCode)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), accName)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("J%d", row), desc)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("K%d", row), item.Debet)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("L%d", row), item.Kredit)
+			_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("K%d", row), fmt.Sprintf("L%d", row), st.num)
 
 			totalDebet += item.Debet
 			totalKredit += item.Kredit
@@ -255,14 +292,14 @@ func (s *AccountingService) writeBukuHarianSheet(fExcel *excelize.File, f domain
 	}
 
 	_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), "TOTAL")
-	_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row), st.totalLabel)
-	_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), totalDebet)
-	_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("J%d", row), totalKredit)
-	_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("I%d", row), fmt.Sprintf("J%d", row), st.totalNum)
-	_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("K%d", row), fmt.Sprintf("M%d", row), st.totalLabel)
+	_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("J%d", row), st.totalLabel)
+	_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("K%d", row), totalDebet)
+	_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("L%d", row), totalKredit)
+	_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("K%d", row), fmt.Sprintf("L%d", row), st.totalNum)
+	_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("M%d", row), fmt.Sprintf("O%d", row), st.totalLabel)
 
 	colWidths := map[string]float64{
-		"A": 6, "B": 13, "C": 28, "D": 22, "E": 16, "F": 12, "G": 26, "H": 38, "I": 18, "J": 18, "K": 13, "L": 14, "M": 14,
+		"A": 6, "B": 13, "C": 28, "D": 22, "E": 16, "F": 18, "G": 22, "H": 12, "I": 26, "J": 38, "K": 18, "L": 18, "M": 13, "N": 14, "O": 14,
 	}
 	for col, w := range colWidths {
 		_ = fExcel.SetColWidth(sheetName, col, col, w)
@@ -405,17 +442,26 @@ func (s *AccountingService) writeBukuBesarSheet(fExcel *excelize.File, f domain.
 		}
 	}
 
-	cards, err := s.GetGeneralLedger(0, ledgerStart, ledgerEnd, f.Location)
+	cards, err := s.GetGeneralLedger(f.AccountID, ledgerStart, ledgerEnd, f.Location, f.Shift)
 	if err != nil {
 		return err
 	}
 
+	shiftTitle := "Semua Shift"
+	if strings.TrimSpace(f.Shift) != "" {
+		if strings.EqualFold(strings.TrimSpace(f.Shift), "unclosed") || strings.EqualFold(strings.TrimSpace(f.Shift), "none") {
+			shiftTitle = "Belum Tutup / Non-Shift"
+		} else {
+			shiftTitle = "Shift " + strings.TrimSpace(f.Shift)
+		}
+	}
+
 	_ = fExcel.SetCellValue(sheetName, "A1", "BUKU BESAR (GENERAL LEDGER)")
 	_ = fExcel.SetCellStyle(sheetName, "A1", "A1", st.title)
-	_ = fExcel.SetCellValue(sheetName, "A2", fmt.Sprintf("Toko: %s | Periode: %s", locTitle, periodeStr))
+	_ = fExcel.SetCellValue(sheetName, "A2", fmt.Sprintf("Toko: %s | Shift: %s | Periode: %s", locTitle, shiftTitle, periodeStr))
 	_ = fExcel.SetCellStyle(sheetName, "A2", "A2", st.subtitle)
 
-	headers := []string{"Tanggal", "No. Bukti", "Ref / Bukti", "Keterangan", "Debet (Rp)", "Kredit (Rp)", "Saldo (Rp)"}
+	headers := []string{"Tanggal", "No. Bukti", "Ref / Bukti", "Shift", "Sumber", "Keterangan", "Debet (Rp)", "Kredit (Rp)", "Saldo (Rp)"}
 	row := 4
 	activeAccountCount := 0
 
@@ -427,8 +473,8 @@ func (s *AccountingService) writeBukuBesarSheet(fExcel *excelize.File, f domain.
 
 		banner := fmt.Sprintf("[%s] %s  |  Tipe: %s (%s)  |  Saldo Awal: Rp %.0f", card.AccountCode, card.AccountName, card.AccountType, card.NormalPosition, card.StartingBalance)
 		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), banner)
-		_ = fExcel.MergeCell(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
-		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.section)
+		_ = fExcel.MergeCell(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("I%d", row))
+		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("I%d", row), st.section)
 		_ = fExcel.SetRowHeight(sheetName, row, 22)
 		row++
 
@@ -436,34 +482,36 @@ func (s *AccountingService) writeBukuBesarSheet(fExcel *excelize.File, f domain.
 			cell, _ := excelize.CoordinatesToCellName(i+1, row)
 			_ = fExcel.SetCellValue(sheetName, cell, h)
 		}
-		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.header)
+		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("I%d", row), st.header)
 		row++
 
 		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), ledgerStart)
-		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("D%d", row), "Saldo Awal Periode")
-		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), card.StartingBalance)
-		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("E%d", row), fmt.Sprintf("G%d", row), st.num)
+		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), "Saldo Awal Periode")
+		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), card.StartingBalance)
+		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("G%d", row), fmt.Sprintf("I%d", row), st.num)
 		row++
 
 		for _, tx := range card.Transactions {
 			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), tx.Date.Format("2006-01-02"))
 			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("B%d", row), tx.EntryNumber)
 			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("C%d", row), tx.Reference)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("D%d", row), tx.Description)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("E%d", row), tx.Debet)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), tx.Kredit)
-			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), tx.Balance)
-			_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("E%d", row), fmt.Sprintf("G%d", row), st.num)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("D%d", row), FormatJournalShiftLabel(tx.Shift, tx.EntryType, tx.EntryNumber, tx.IsManual))
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("E%d", row), tx.SourceLabel)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), tx.Description)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), tx.Debet)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("H%d", row), tx.Kredit)
+			_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), tx.Balance)
+			_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("G%d", row), fmt.Sprintf("I%d", row), st.num)
 			row++
 		}
 
 		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("TOTAL & SALDO AKHIR (%s - %s)", card.AccountCode, card.AccountName))
-		_ = fExcel.MergeCell(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row))
-		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row), st.totalLabel)
-		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("E%d", row), card.TotalDebet)
-		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("F%d", row), card.TotalKredit)
-		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), card.EndingBalance)
-		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("E%d", row), fmt.Sprintf("G%d", row), st.totalNum)
+		_ = fExcel.MergeCell(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
+		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.totalLabel)
+		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("G%d", row), card.TotalDebet)
+		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("H%d", row), card.TotalKredit)
+		_ = fExcel.SetCellValue(sheetName, fmt.Sprintf("I%d", row), card.EndingBalance)
+		_ = fExcel.SetCellStyle(sheetName, fmt.Sprintf("G%d", row), fmt.Sprintf("I%d", row), st.totalNum)
 		row += 2
 	}
 
@@ -472,7 +520,7 @@ func (s *AccountingService) writeBukuBesarSheet(fExcel *excelize.File, f domain.
 		_ = fExcel.SetCellStyle(sheetName, "A4", "A4", st.subtitle)
 	}
 
-	colWidths := map[string]float64{"A": 14, "B": 28, "C": 22, "D": 40, "E": 18, "F": 18, "G": 20}
+	colWidths := map[string]float64{"A": 14, "B": 28, "C": 22, "D": 18, "E": 20, "F": 40, "G": 18, "H": 18, "I": 20}
 	for col, w := range colWidths {
 		_ = fExcel.SetColWidth(sheetName, col, col, w)
 	}
@@ -796,4 +844,58 @@ func (s *AccountingService) writeBalanceSheetSheet(fExcel *excelize.File, f doma
 		_ = fExcel.SetColWidth(sheetName, col, col, w)
 	}
 	return nil
+}
+
+var allAccountingExportSheetOrder = []string{
+	"buku_harian",
+	"rekapitulasi",
+	"buku_besar",
+	"bagan_akun",
+	"piutang",
+	"laba_rugi",
+	"neraca",
+}
+
+func normalizeAccountingExportSheetKey(token string) string {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "buku_harian", "buku-harian", "jurnal", "tab-jurnal", "jurnal_umum":
+		return "buku_harian"
+	case "rekapitulasi", "rekap", "tab-rekap", "neraca_saldo", "rekapitulasi_jurnal":
+		return "rekapitulasi"
+	case "buku_besar", "buku-besar", "ledger", "tab-ledger":
+		return "buku_besar"
+	case "bagan_akun", "bagan-akun", "coa", "tab-coa":
+		return "bagan_akun"
+	case "piutang", "tab-piutang", "piutang_dagang", "ar":
+		return "piutang"
+	case "laba_rugi", "laba-rugi", "income_statement", "profit_loss", "lr":
+		return "laba_rugi"
+	case "neraca", "balance_sheet", "bs":
+		return "neraca"
+	default:
+		return ""
+	}
+}
+
+func parseSelectedExportSheets(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") || strings.EqualFold(trimmed, "semua") {
+		return append([]string(nil), allAccountingExportSheetOrder...), nil
+	}
+	chosen := make(map[string]bool)
+	for _, part := range strings.Split(trimmed, ",") {
+		if k := normalizeAccountingExportSheetKey(part); k != "" {
+			chosen[k] = true
+		}
+	}
+	var result []string
+	for _, canonical := range allAccountingExportSheetOrder {
+		if chosen[canonical] {
+			result = append(result, canonical)
+		}
+	}
+	if len(result) == 0 {
+		return nil, fmt.Errorf("minimal pilih 1 sheet laporan yang valid untuk di-export")
+	}
+	return result, nil
 }

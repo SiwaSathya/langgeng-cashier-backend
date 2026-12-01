@@ -449,15 +449,44 @@ func applySalesFilters(query *gorm.DB, f domain.SalesFilter) *gorm.DB {
 		query = query.Where("LOWER(member_name) LIKE ?", "%"+strings.ToLower(strings.TrimSpace(f.Member))+"%")
 	}
 
-	// 4. Filter Metode Pembayaran
+	// 4. Filter Metode Pembayaran (mendukung kategori utama seperti EDC/Transfer/Kredit, sub-bank seperti "EDC - BRI", serta Split Payment)
 	if f.Method != "" {
-		m := strings.TrimSpace(f.Method)
-		if strings.EqualFold(m, "Tunai") || strings.EqualFold(m, "Bayar Tunai") {
-			query = query.Where("LOWER(payment_method) LIKE ?", "%tunai%")
-		} else if strings.EqualFold(m, "Bon") || strings.EqualFold(m, "Bon / Utang") {
-			query = query.Where("is_bon = ? OR LOWER(payment_method) LIKE ?", true, "%bon%")
-		} else {
-			query = query.Where("LOWER(payment_method) = ?", strings.ToLower(m))
+		cat, sub := parseMethodFilterParts(f.Method)
+		switch {
+		case cat == "tunai":
+			query = query.Where(
+				"(LOWER(payment_method) LIKE ? OR LOWER(payment_method) LIKE ? OR invoice IN (SELECT s2.invoice FROM sales s2 JOIN payment_methods pm ON pm.sales_id = s2.id WHERE pm.deleted_at IS NULL AND s2.deleted_at IS NULL AND (LOWER(pm.type) LIKE ? OR LOWER(pm.type) LIKE ?)))",
+				"%tunai%", "%cash%", "%tunai%", "%cash%",
+			)
+		case cat == "bon":
+			query = query.Where("(is_bon = ? OR LOWER(payment_method) LIKE ? OR LOWER(payment_method) LIKE ?)", true, "%bon%", "%utang%")
+		case sub != "" && cat == "kredit":
+			subPattern := "%" + sub + "%"
+			query = query.Where(
+				"(LOWER(payment_method) LIKE ? OR invoice IN (SELECT s2.invoice FROM sales s2 JOIN payment_methods pm ON pm.sales_id = s2.id WHERE pm.deleted_at IS NULL AND s2.deleted_at IS NULL AND LOWER(pm.type) LIKE ?))",
+				subPattern, subPattern,
+			)
+		case sub != "":
+			// Contoh: "EDC - BRI" -> hindari false-positive "EDC - BCA, Transfer - BRI" pada kolom payment_method gabungan
+			compactPattern := "%" + cat + "-" + sub + "%"
+			catPattern := "%" + cat + "%"
+			subPattern := "%" + sub + "%"
+			query = query.Where(
+				"(REPLACE(LOWER(payment_method), ' ', '') LIKE ? OR invoice IN (SELECT s2.invoice FROM sales s2 JOIN payment_methods pm ON pm.sales_id = s2.id WHERE pm.deleted_at IS NULL AND s2.deleted_at IS NULL AND (REPLACE(LOWER(pm.type), ' ', '') LIKE ? OR (LOWER(pm.type) LIKE ? AND LOWER(pm.type) LIKE ?))))",
+				compactPattern, compactPattern, catPattern, subPattern,
+			)
+		case cat == "kredit":
+			query = query.Where(
+				"(LOWER(payment_method) LIKE ? OR LOWER(payment_method) LIKE ? OR LOWER(payment_method) LIKE ? OR LOWER(payment_method) LIKE ? OR LOWER(payment_method) LIKE ? OR invoice IN (SELECT s2.invoice FROM sales s2 JOIN payment_methods pm ON pm.sales_id = s2.id WHERE pm.deleted_at IS NULL AND s2.deleted_at IS NULL AND (LOWER(pm.type) LIKE ? OR LOWER(pm.type) LIKE ? OR LOWER(pm.type) LIKE ? OR LOWER(pm.type) LIKE ? OR LOWER(pm.type) LIKE ?)))",
+				"%kredit%", "%leasing%", "%fif%", "%adira%", "%hci%",
+				"%kredit%", "%leasing%", "%fif%", "%adira%", "%hci%",
+			)
+		default:
+			pattern := "%" + cat + "%"
+			query = query.Where(
+				"(LOWER(payment_method) LIKE ? OR invoice IN (SELECT s2.invoice FROM sales s2 JOIN payment_methods pm ON pm.sales_id = s2.id WHERE pm.deleted_at IS NULL AND s2.deleted_at IS NULL AND LOWER(pm.type) LIKE ?))",
+				pattern, pattern,
+			)
 		}
 	}
 
@@ -594,6 +623,7 @@ func (s *TransactionService) GetPaginatedSales(f domain.SalesFilter) ([]domain.S
 	}
 
 	groups := GroupSalesByInvoice(sales)
+	groups = AnnotateGroupsForPaymentFilter(groups, f.Method)
 	sort.SliceStable(groups, func(i, j int) bool {
 		return invoiceOrderMap[groups[i].Invoice] < invoiceOrderMap[groups[j].Invoice]
 	})
@@ -620,7 +650,7 @@ func (s *TransactionService) GetAllSales(f domain.SalesFilter) ([]domain.SalesTr
 		return nil, err
 	}
 
-	return GroupSalesByInvoice(results), nil
+	return AnnotateGroupsForPaymentFilter(GroupSalesByInvoice(results), f.Method), nil
 }
 
 func (s *TransactionService) GetAllExpenditure(f domain.ExpenseFilter) (map[string]interface{}, error) {
@@ -1034,6 +1064,11 @@ func (s *TransactionService) UpdateSalesShift(shift uint, location string) error
 			}
 		}
 
+		// 4. Sinkronkan kolom shift pada Buku Harian (journal_entries) agar real-time akurat
+		if s.AccountingSvc != nil {
+			_ = s.AccountingSvc.SyncJournalShiftsFromSources(tx)
+		}
+
 		return nil
 	})
 }
@@ -1161,6 +1196,10 @@ func (s *TransactionService) CloseShiftByInvoice(invoice string, shift uint) err
 			return fmt.Errorf("gagal menutup shift pembayaran: %w", err)
 		}
 
+		// 3. Sinkronkan shift pada jurnal Buku Harian terkait invoice ini
+		sh := shift
+		_ = SyncJournalShiftForInvoicesTx(tx, []string{invoice}, &sh)
+
 		return nil
 	})
 }
@@ -1201,6 +1240,10 @@ func (s *TransactionService) CloseShiftBulk(invoices []string, shift uint) (int6
 			return fmt.Errorf("gagal menutup shift pembayaran: %w", err)
 		}
 
+		// 3. Sinkronkan shift pada jurnal Buku Harian terkait invoice-invoice ini
+		sh := shift
+		_ = SyncJournalShiftForInvoicesTx(tx, cleanInvoices, &sh)
+
 		return nil
 	})
 
@@ -1232,6 +1275,9 @@ func (s *TransactionService) UndoShiftByInvoice(invoice string) error {
 		if err := tx.Exec("UPDATE payment_methods SET shift = NULL WHERE sales_id IN (SELECT id FROM sales WHERE invoice = ?)", invoice).Error; err != nil {
 			return fmt.Errorf("gagal membatalkan shift pembayaran: %w", err)
 		}
+
+		// 3. Reset shift pada jurnal Buku Harian terkait invoice ini
+		_ = SyncJournalShiftForInvoicesTx(tx, []string{invoice}, nil)
 
 		return nil
 	})
@@ -1366,6 +1412,11 @@ func (s *TransactionService) UndoShiftBatch(dateStr string, shift uint, location
 			if err := tx.Exec("UPDATE expenses SET shift = NULL WHERE shift = ? AND tanggal BETWEEN ? AND ? AND location = ?", shift, startDay, endDay, loc).Error; err != nil {
 				return fmt.Errorf("gagal membatalkan shift pengeluaran: %w", err)
 			}
+		}
+
+		// 4. Sinkronkan ulang shift pada Buku Harian (journal_entries)
+		if s.AccountingSvc != nil {
+			_ = s.AccountingSvc.SyncJournalShiftsFromSources(tx)
 		}
 
 		return nil

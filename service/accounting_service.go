@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,8 +17,9 @@ import (
 )
 
 type AccountingService struct {
-	DB          *gorm.DB
-	syncRunning atomic.Bool
+	DB            *gorm.DB
+	syncRunning   atomic.Bool
+	shiftSyncOnce sync.Once
 }
 
 func NewAccountingService(db *gorm.DB) *AccountingService {
@@ -382,6 +384,11 @@ func (s *AccountingService) CreateJournalEntry(req domain.CreateJournalRequest, 
 		}
 
 		now := time.Now()
+		var entryShift *uint
+		if req.Shift != nil && *req.Shift > 0 {
+			v := *req.Shift
+			entryShift = &v
+		}
 		entry := domain.JournalEntry{
 			EntryNumber: entryNumber,
 			Date:        entryDate,
@@ -389,6 +396,7 @@ func (s *AccountingService) CreateJournalEntry(req domain.CreateJournalRequest, 
 			Reference:   req.Reference,
 			Location:    location,
 			CostCenter:  costCenter,
+			Shift:       entryShift,
 			Status:      status,
 			EntryType:   entryType,
 			IsManual:    true,
@@ -422,6 +430,7 @@ func (s *AccountingService) CreateJournalEntry(req domain.CreateJournalRequest, 
 	}
 
 	s.DB.Preload("Items.Account").First(&created, created.ID)
+	created.SourceLabel = ResolveJournalSourceLabel(created.EntryType, created.EntryNumber, created.IsManual)
 	return &created, nil
 }
 
@@ -468,6 +477,12 @@ func (s *AccountingService) UpdateJournalEntry(id uint, req domain.CreateJournal
 	}
 	if req.EntryType != "" {
 		entry.EntryType = strings.ToUpper(strings.TrimSpace(req.EntryType))
+	}
+	if req.Shift != nil && *req.Shift > 0 {
+		v := *req.Shift
+		entry.Shift = &v
+	} else {
+		entry.Shift = nil
 	}
 	entry.UpdatedBy = actor.Name
 
@@ -577,10 +592,12 @@ func (s *AccountingService) UpdateJournalEntry(id uint, req domain.CreateJournal
 	}
 
 	s.DB.Preload("Items.Account").First(&entry, entry.ID)
+	entry.SourceLabel = ResolveJournalSourceLabel(entry.EntryType, entry.EntryNumber, entry.IsManual)
 	return &entry, nil
 }
 
 func (s *AccountingService) GetAllJournalEntries(f domain.JournalFilter) ([]domain.JournalEntry, int64, error) {
+	s.EnsureJournalShiftsSynced()
 	var entries []domain.JournalEntry
 	var total int64
 
@@ -630,6 +647,7 @@ func (s *AccountingService) GetAllJournalEntries(f domain.JournalFilter) ([]doma
 	} else if strings.EqualFold(f.Source, "auto") {
 		query = query.Where("is_manual = false")
 	}
+	query = applyJournalShiftFilter(query, f.Shift)
 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -646,14 +664,19 @@ func (s *AccountingService) GetAllJournalEntries(f domain.JournalFilter) ([]doma
 	offset := (page - 1) * limit
 
 	err := query.Order("date desc, id desc").Limit(limit).Offset(offset).Find(&entries).Error
+	if err == nil {
+		populateJournalSourceLabels(entries)
+	}
 	return entries, total, err
 }
 
 func (s *AccountingService) GetJournalEntryByID(id uint) (*domain.JournalEntry, error) {
+	s.EnsureJournalShiftsSynced()
 	var entry domain.JournalEntry
 	if err := s.DB.Preload("Items.Account").First(&entry, id).Error; err != nil {
 		return nil, errors.New("jurnal transaksi tidak ditemukan")
 	}
+	entry.SourceLabel = ResolveJournalSourceLabel(entry.EntryType, entry.EntryNumber, entry.IsManual)
 	return &entry, nil
 }
 
@@ -773,7 +796,12 @@ func (s *AccountingService) GetRekapitulasi(startDate, endDate, location string)
 // BUKU BESAR (GENERAL LEDGER — HANYA POSTED/VOIDED)
 // -------------------------------------------------------------
 
-func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate, location string) ([]domain.LedgerAccountCard, error) {
+func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate, location string, optionalShift ...string) ([]domain.LedgerAccountCard, error) {
+	s.EnsureJournalShiftsSynced()
+	shiftFilter := ""
+	if len(optionalShift) > 0 {
+		shiftFilter = strings.TrimSpace(optionalShift[0])
+	}
 	if startDate == "" || endDate == "" {
 		now := time.Now()
 		startDate = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Format("2006-01-02")
@@ -837,12 +865,16 @@ func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate,
 		Status      string
 		Description string
 		Reference   string
+		Shift       *uint
+		EntryType   string
+		IsManual    bool
+		Location    string
 		Debet       float64
 		Kredit      float64
 	}
 	var allRows []rowResult
 	rowsQ := s.DB.Table("journal_items").
-		Select("journal_items.id, journal_items.account_id, journal_entries.date, journal_entries.entry_number, journal_entries.status, COALESCE(NULLIF(journal_items.description, ''), journal_entries.description) as description, journal_entries.reference, journal_items.debet, journal_items.kredit").
+		Select("journal_items.id, journal_items.account_id, journal_entries.date, journal_entries.entry_number, journal_entries.status, COALESCE(NULLIF(journal_items.description, ''), journal_entries.description) as description, journal_entries.reference, journal_entries.shift, journal_entries.entry_type, journal_entries.is_manual, journal_entries.location, journal_items.debet, journal_items.kredit").
 		Joins("JOIN journal_entries ON journal_entries.id = journal_items.journal_entry_id").
 		Where("journal_items.deleted_at IS NULL AND journal_entries.deleted_at IS NULL").
 		Where("journal_entries.status IN ('POSTED', 'VOIDED')").
@@ -851,6 +883,7 @@ func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate,
 	if location != "" && !strings.EqualFold(location, "Semua Toko") {
 		rowsQ = rowsQ.Where("journal_entries.location = ?", location)
 	}
+	rowsQ = applyJournalShiftFilter(rowsQ, shiftFilter)
 	if err := rowsQ.Order("journal_entries.date asc, journal_items.id asc").Scan(&allRows).Error; err != nil {
 		return nil, err
 	}
@@ -894,6 +927,11 @@ func (s *AccountingService) GetGeneralLedger(accountID uint, startDate, endDate,
 				Status:      r.Status,
 				Description: r.Description,
 				Reference:   r.Reference,
+				Shift:       r.Shift,
+				EntryType:   r.EntryType,
+				IsManual:    r.IsManual,
+				SourceLabel: ResolveJournalSourceLabel(r.EntryType, r.EntryNumber, r.IsManual),
+				Location:    r.Location,
 				Debet:       d,
 				Kredit:      k,
 				Balance:     currentBal,
@@ -1002,6 +1040,7 @@ func (s *AccountingService) AutoPostSalesJournal(tx *gorm.DB, invoice string, pa
 		})
 	}
 
+	salesShift := lookupSalesShift(tx, invoice)
 	now := time.Now()
 	entry := domain.JournalEntry{
 		EntryNumber: entryNumber,
@@ -1009,6 +1048,7 @@ func (s *AccountingService) AutoPostSalesJournal(tx *gorm.DB, invoice string, pa
 		Description: fmt.Sprintf("PENJUALAN NOTA %s (%s)", invoice, paymentMethod),
 		Reference:   invoice,
 		Location:    loc,
+		Shift:       salesShift,
 		Status:      "POSTED",
 		EntryType:   "AUTO_SALES",
 		IsManual:    false,
@@ -1125,6 +1165,10 @@ func (s *AccountingService) AutoPostExpenseJournal(tx *gorm.DB, nota, deskripsi,
 		desc = kategori
 	}
 
+	var expShift *uint
+	if len(expenseID) > 0 && expenseID[0] > 0 {
+		expShift = lookupExpenseShift(tx, expenseID[0])
+	}
 	now := time.Now()
 	entry := domain.JournalEntry{
 		EntryNumber: entryNumber,
@@ -1132,6 +1176,7 @@ func (s *AccountingService) AutoPostExpenseJournal(tx *gorm.DB, nota, deskripsi,
 		Description: fmt.Sprintf("BIAYA OPERASIONAL: %s", desc),
 		Reference:   cleanNota,
 		Location:    location,
+		Shift:       expShift,
 		Status:      "POSTED",
 		EntryType:   "AUTO_EXPENSE",
 		IsManual:    false,
@@ -1971,6 +2016,9 @@ func (s *AccountingService) SyncAllAccountingWithProgress(
 				})
 			}
 		}
+
+		// Pastikan seluruh kolom shift pada jurnal otomatis tersinkronkan penuh dari sales/expenses/pelunasan
+		_ = s.SyncJournalShiftsFromSources(trx)
 
 		// Tahap 8: Pastikan Periode Tahun Buku untuk seluruh tahun transaksi historis & catat Audit Trail
 		emit(8, 95, "periods_audit", "Memastikan periode tahun buku historis & mencatat Audit Trail...", false, "", nil)

@@ -135,6 +135,7 @@ func (s *AccountingService) AutoPostReturJournal(
 		date = time.Now()
 	}
 
+	retShift := lookupSalesShift(tx, invoice)
 	now := time.Now()
 	entry := domain.JournalEntry{
 		EntryNumber: entryNumber,
@@ -142,6 +143,7 @@ func (s *AccountingService) AutoPostReturJournal(
 		Description: fmt.Sprintf("RETUR PENJUALAN #%d NOTA %s (%s)", returID, invoice, strings.TrimSpace(refundMethod)),
 		Reference:   invoice,
 		Location:    loc,
+		Shift:       retShift,
 		Status:      "POSTED",
 		EntryType:   "AUTO_RETUR",
 		IsManual:    false,

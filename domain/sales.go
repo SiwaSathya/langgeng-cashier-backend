@@ -140,9 +140,13 @@ type SalesTransactionGroup struct {
 	Shift            *uint           `json:"shift"`
 	TotalQty         float64         `json:"total_qty"`
 	TotalReturnedQty float64         `json:"total_returned_qty"`
-	IsBon            bool            `json:"is_bon"` // <-- Tambahkan ini
-	Items            []Sales         `json:"items"`
-	PaymentMethods   []PaymentMethod `gorm:"foreignKey:SalesID" json:"payment_methods,omitempty"`
+	IsBon              bool            `json:"is_bon"` // <-- Tambahkan ini
+	IsSplitPayment     bool            `json:"is_split_payment,omitempty"`
+	FilteredMethod     string          `json:"filtered_method,omitempty"`
+	FilteredMethodPaid float64         `json:"filtered_method_paid,omitempty"`
+	FilteredMethodNet  float64         `json:"filtered_method_net,omitempty"`
+	Items              []Sales         `json:"items"`
+	PaymentMethods     []PaymentMethod `gorm:"foreignKey:SalesID" json:"payment_methods,omitempty"`
 }
 
 // Struct untuk filter Sales
