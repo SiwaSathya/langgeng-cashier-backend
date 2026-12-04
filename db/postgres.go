@@ -99,7 +99,7 @@ func New() {
 	_ = db.Exec("ALTER TABLE piutang_dagangs ALTER COLUMN kredit TYPE NUMERIC(18,2) USING COALESCE(kredit, 0)::NUMERIC(18,2);")
 	_ = db.Exec("ALTER TABLE piutang_dagangs ALTER COLUMN saldo_akhir TYPE NUMERIC(18,2) USING COALESCE(saldo_akhir, 0)::NUMERIC(18,2);")
 
-	// 6. Pastikan tabel Fase 1 & Fase 2 selalu tersedia di production maupun dev (non-destruktif)
+	// 6. Pastikan tabel Fase 1, Fase 2 & Approval selalu tersedia di production maupun dev (non-destruktif)
 	_ = db.AutoMigrate(
 		&domain.AccountingSetting{},
 		&domain.AccountingPeriod{},
@@ -114,6 +114,7 @@ func New() {
 		&domain.TaxRate{},
 		&domain.ManualFiscalAdjustment{},
 		&domain.TaxWithholdingRecord{},
+		&domain.ExpenseDeleteRequest{},
 	)
 
 	// 7. Backfill aman untuk data historis
@@ -186,6 +187,7 @@ func RegisterTableToMigrate(db *gorm.DB) {
 		&domain.RevokedToken{},
 		&domain.ProductEditRequest{},
 		&domain.SalesDeleteRequest{},
+		&domain.ExpenseDeleteRequest{},
 	)
 
 	if e != nil {

@@ -138,6 +138,24 @@ func TestProductEditRequestWorkflowEndToEnd(t *testing.T) {
 		}
 	}
 
+	// 1b. Kasir & Super-Kasir WAJIB mengisi alasan perubahan minimal 3 karakter (ditolak 400 jika kosong/terlalu pendek)
+	for _, tc := range []struct {
+		name   string
+		token  string
+		reason string
+	}{
+		{"kasir kosong", tokKasir, ""},
+		{"kasir terlalu pendek", tokKasir, "ok"},
+		{"super-kasir spasi", tokSuperKasir, "   "},
+	} {
+		badPayload := fmt.Sprintf(`{"kode":"%s","nama":"TV LED Uji Revisi 32\"","satuan":"UNIT","saldo":10,"h_beli":1500000,"h_pokok":1550000,"h_jual":2150000,"category_id":%d,"brand_id":%d,"supplier_id":"%s","reason":"%s"}`,
+			uniqueCode, cat.ID, brand.ID, supplier.ID, tc.reason)
+		code, resErr := doReq("POST", fmt.Sprintf("/api/products/%d/edit-requests", prod.ID), tc.token, badPayload)
+		if code != fiber.StatusBadRequest {
+			t.Fatalf("%s seharusnya ditolak 400 karena alasan wajib diisi, dapat %d: %v", tc.name, code, resErr)
+		}
+	}
+
 	// 2. Kasir mengajukan edit -> 201 Pending, produk utama BELUM berubah
 	payload1 := fmt.Sprintf(`{"kode":"%s","nama":"TV LED Uji Revisi 32\"","satuan":"UNIT","saldo":10,"h_beli":1500000,"h_pokok":1550000,"h_jual":2150000,"category_id":%d,"brand_id":%d,"supplier_id":"%s","reason":"Penyesuaian harga katalog baru"}`,
 		uniqueCode, cat.ID, brand.ID, supplier.ID)

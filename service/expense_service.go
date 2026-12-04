@@ -167,19 +167,7 @@ func (s *ExpenseService) UpdateExpense(id string, input *domain.Expense) error {
 
 func (s *ExpenseService) DeleteExpense(id string) error {
 	return s.DB.Transaction(func(tx *gorm.DB) error {
-		var expense domain.Expense
-		if err := tx.First(&expense, "id = ?", id).Error; err != nil {
-			return err
-		}
-		var entries []domain.JournalEntry
-		tx.Where("entry_number LIKE ?", fmt.Sprintf("JV-EXP-ID%d-%%", expense.ID)).Find(&entries)
-		if len(entries) == 0 && expense.Nota != "" {
-			tx.Where("reference = ? AND entry_number LIKE 'JV-EXP-%' AND entry_number NOT LIKE 'JV-EXP-ID%'", expense.Nota).Find(&entries)
-		}
-		for _, e := range entries {
-			tx.Select("Items").Delete(&e)
-		}
-		return tx.Delete(&expense).Error
+		return s.deleteExpenseTx(tx, id)
 	})
 }
 

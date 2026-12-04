@@ -27,6 +27,14 @@ func NewExpenseHandler(s *service.ExpenseService, auth ...*service.AuthService) 
 
 func (h *ExpenseHandler) RegisterRoutes(app *fiber.App) {
 	api := app.Group("/api")
+
+	// --- INBOX PERSETUJUAN HAPUS PENGELUARAN (didaftarkan SEBELUM /expenses/:id agar tidak tertangkap sebagai :id) ---
+	api.Get("/expenses/delete-requests", h.ListExpenseDeleteRequests)
+	api.Post("/expenses/delete-requests", h.CreateExpenseDeleteRequest)
+	api.Post("/expenses/delete-requests/:reqId/approve", h.ApproveExpenseDeleteRequest)
+	api.Post("/expenses/delete-requests/:reqId/reject", h.RejectExpenseDeleteRequest)
+	api.Post("/expenses/delete-requests/:reqId/cancel", h.CancelExpenseDeleteRequest)
+
 	api.Post("/expenses", h.Create)
 	api.Get("/expenses", h.GetAll)
 	api.Get("/expenses/:id", h.GetByID)
@@ -70,6 +78,46 @@ func (h *ExpenseHandler) parseClaims(c *fiber.Ctx) (jwt.MapClaims, error) {
 		return nil, errors.New("claims token tidak valid")
 	}
 	return claims, nil
+}
+
+func expenseDeleteReqErrorStatus(err error) int {
+	if err == nil {
+		return fiber.StatusOK
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "akses ditolak") {
+		return fiber.StatusForbidden
+	}
+	if strings.Contains(msg, "tidak ditemukan") {
+		return fiber.StatusNotFound
+	}
+	return fiber.StatusBadRequest
+}
+
+func (h *ExpenseHandler) resolveVerifiedActor(c *fiber.Ctx) (domain.EditRequestActor, error) {
+	claims, errClaims := h.parseClaims(c)
+	if h.AuthService != nil && errClaims != nil {
+		return domain.EditRequestActor{}, errClaims
+	}
+	actor := extractEditRequestActor(c)
+	if claims != nil {
+		if actor.UserID == "" {
+			actor.UserID = cleanClaimString(claims["user_id"])
+		}
+		if actor.Name == "" {
+			actor.Name = cleanClaimString(claims["name"])
+			if actor.Name == "" {
+				actor.Name = cleanClaimString(claims["username"])
+			}
+		}
+		if actor.Role == "" {
+			actor.Role = cleanClaimString(claims["role"])
+		}
+		if actor.Location == "" {
+			actor.Location = cleanClaimString(claims["location"])
+		}
+	}
+	return actor, nil
 }
 
 // checkSuperadmin memvalidasi bahwa pengguna yang mengakses endpoint memiliki role superadmin
@@ -248,14 +296,252 @@ func (h *ExpenseHandler) Update(c *fiber.Ctx) error {
 }
 
 func (h *ExpenseHandler) Delete(c *fiber.Ctx) error {
-	id := c.Params("id")
-	if err := h.authorizeExpenseBranch(c, id); err != nil {
+	idStr := strings.TrimSpace(c.Params("id"))
+	if idStr == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"status":  "error",
+			"error":   "ID pengeluaran tidak boleh kosong",
+			"message": "ID pengeluaran tidak boleh kosong",
+		})
+	}
+
+	// 1. Verifikasi otentikasi & identitas aktor dari JWT
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"status":  "error",
+			"error":   "Otentikasi diperlukan untuk menghapus pengeluaran: " + errAuth.Error(),
+			"message": "Otentikasi diperlukan untuk menghapus pengeluaran: " + errAuth.Error(),
+			"code":    "AUTH_REQUIRED",
+		})
+	}
+
+	// 2. Jalankan alur Approval Workflow (Admin/SuperAdmin = Auto-Approve, Kasir/Super-Kasir = Pending Inbox)
+	if actor.Role != "" {
+		if !service.CanRequestExpenseDelete(actor.Role) {
+			msg := "Akses ditolak: role Anda tidak memiliki izin menghapus atau mengajukan penghapusan pengeluaran"
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"status":  "error",
+				"error":   msg,
+				"message": msg,
+			})
+		}
+
+		expID, errParse := strconv.ParseUint(idStr, 10, 64)
+		if errParse != nil || expID == 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"status":  "error",
+				"error":   "ID pengeluaran tidak valid",
+				"message": "ID pengeluaran tidak valid",
+			})
+		}
+
+		var payload domain.CreateExpenseDeleteRequestPayload
+		_ = c.BodyParser(&payload)
+		reason := strings.TrimSpace(payload.Reason)
+		if reason == "" {
+			reason = strings.TrimSpace(c.Query("reason"))
+		}
+		if !service.IsAutoApproveEditRole(actor.Role) && len(reason) < 3 {
+			nameLabel := actor.Name
+			if nameLabel == "" {
+				nameLabel = actor.Role
+			}
+			reason = "Pengajuan penghapusan pengeluaran oleh " + nameLabel
+		}
+
+		reqRecord, err := h.Service.CreateExpenseDeleteRequest(uint(expID), reason, actor)
+		if err != nil {
+			return c.Status(expenseDeleteReqErrorStatus(err)).JSON(fiber.Map{
+				"status":  "error",
+				"error":   err.Error(),
+				"message": err.Error(),
+			})
+		}
+
+		if reqRecord.Status == "Pending" {
+			return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+				"status":           "pending",
+				"message":          "Pengajuan penghapusan pengeluaran telah dikirim ke Inbox Admin / Super Admin untuk persetujuan",
+				"pending_approval": true,
+				"auto_approved":    false,
+				"data":             reqRecord,
+			})
+		}
+
+		return c.JSON(fiber.Map{
+			"status":           "success",
+			"message":          "Data pengeluaran berhasil dihapus beserta jurnal terkait (Auto-Approved)",
+			"pending_approval": false,
+			"auto_approved":    true,
+			"data":             reqRecord,
+		})
+	}
+
+	// Fallback khusus unit test terisolasi tanpa AuthService
+	if err := h.authorizeExpenseBranch(c, idStr); err != nil {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"status": "error", "error": err.Error(), "message": err.Error(), "code": "BOLA_IDOR_VIOLATION"})
 	}
-	if err := h.Service.DeleteExpense(id); err != nil {
+	if err := h.Service.DeleteExpense(idStr); err != nil {
 		return c.Status(500).JSON(fiber.Map{"status": "error", "message": err.Error()})
 	}
 	return c.JSON(fiber.Map{"status": "success", "message": "Expense deleted"})
+}
+
+// ListExpenseDeleteRequests mengambil daftar pengajuan hapus pengeluaran beserta ringkasan jumlah per status
+func (h *ExpenseHandler) ListExpenseDeleteRequests(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	page, _ := strconv.Atoi(c.Query("page", "1"))
+	limit, _ := strconv.Atoi(c.Query("limit", "50"))
+
+	filter := domain.ExpenseDeleteRequestFilter{
+		Status:        strings.TrimSpace(c.Query("status")),
+		Location:      strings.TrimSpace(c.Query("location")),
+		Search:        strings.TrimSpace(c.Query("search")),
+		RequestedByID: strings.TrimSpace(c.Query("requested_by_id")),
+		Page:          page,
+		Limit:         limit,
+	}
+
+	list, total, summary, err := h.Service.ListExpenseDeleteRequests(filter, actor)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"data":    list,
+		"total":   total,
+		"page":    page,
+		"limit":   limit,
+		"summary": summary,
+	})
+}
+
+// CreateExpenseDeleteRequest membuat pengajuan hapus pengeluaran (atau langsung auto-approve untuk Admin/Super Admin)
+func (h *ExpenseHandler) CreateExpenseDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	var payload domain.CreateExpenseDeleteRequestPayload
+	if err := c.BodyParser(&payload); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "Format data pengajuan hapus pengeluaran tidak valid: " + err.Error(),
+		})
+	}
+
+	reqRecord, err := h.Service.CreateExpenseDeleteRequest(payload.ExpenseID, payload.Reason, actor)
+	if err != nil {
+		return c.Status(expenseDeleteReqErrorStatus(err)).JSON(fiber.Map{
+			"error": err.Error(),
+		})
+	}
+
+	if reqRecord.Status == "Pending" {
+		return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+			"message":          "Pengajuan penghapusan pengeluaran telah dikirim ke Inbox Admin / Super Admin untuk persetujuan",
+			"pending_approval": true,
+			"auto_approved":    false,
+			"data":             reqRecord,
+		})
+	}
+
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{
+		"message":          "Data pengeluaran berhasil dihapus beserta jurnal terkait (Auto-Approved)",
+		"pending_approval": false,
+		"auto_approved":    true,
+		"data":             reqRecord,
+	})
+}
+
+// ApproveExpenseDeleteRequest menyetujui pengajuan hapus pengeluaran (Admin / Super Admin)
+func (h *ExpenseHandler) ApproveExpenseDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+	if !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak menyetujui penghapusan pengeluaran",
+		})
+	}
+
+	reqID, err := strconv.Atoi(c.Params("reqId"))
+	if err != nil || reqID <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID pengajuan tidak valid"})
+	}
+
+	var payload domain.ReviewApprovalPayload
+	_ = c.BodyParser(&payload)
+
+	result, err := h.Service.ApproveExpenseDeleteRequest(uint(reqID), payload.ReviewNote, actor)
+	if err != nil {
+		return c.Status(expenseDeleteReqErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Pengajuan hapus pengeluaran disetujui. Data pengeluaran beserta jurnal terkait telah dihapus.",
+		"data":    result,
+	})
+}
+
+// RejectExpenseDeleteRequest menolak pengajuan hapus pengeluaran (Admin / Super Admin)
+func (h *ExpenseHandler) RejectExpenseDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+	if !service.IsAutoApproveEditRole(actor.Role) {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "Akses ditolak: hanya Admin atau Super Admin yang berhak menolak penghapusan pengeluaran",
+		})
+	}
+
+	reqID, err := strconv.Atoi(c.Params("reqId"))
+	if err != nil || reqID <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID pengajuan tidak valid"})
+	}
+
+	var payload domain.ReviewApprovalPayload
+	_ = c.BodyParser(&payload)
+
+	result, err := h.Service.RejectExpenseDeleteRequest(uint(reqID), payload.ReviewNote, actor)
+	if err != nil {
+		return c.Status(expenseDeleteReqErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Pengajuan hapus pengeluaran telah ditolak. Data pengeluaran tetap utuh.",
+		"data":    result,
+	})
+}
+
+// CancelExpenseDeleteRequest membatalkan pengajuan hapus pengeluaran yang masih Pending
+func (h *ExpenseHandler) CancelExpenseDeleteRequest(c *fiber.Ctx) error {
+	actor, errAuth := h.resolveVerifiedActor(c)
+	if errAuth != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": errAuth.Error()})
+	}
+
+	reqID, err := strconv.Atoi(c.Params("reqId"))
+	if err != nil || reqID <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID pengajuan tidak valid"})
+	}
+
+	result, err := h.Service.CancelExpenseDeleteRequest(uint(reqID), actor)
+	if err != nil {
+		return c.Status(expenseDeleteReqErrorStatus(err)).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Pengajuan penghapusan pengeluaran berhasil dibatalkan.",
+		"data":    result,
+	})
 }
 
 // UndoShiftExpense membatalkan status tutup shift pengeluaran (kembali ke Belum Tutup)

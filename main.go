@@ -244,6 +244,15 @@ func main() {
 	app.Post("/api/suppliers", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
 	app.Put("/api/suppliers/:id", http.RequireRoles(authService, "superadmin", "admin", "super-kasir"))
 	app.Delete("/api/suppliers/:id", http.RequireRoles(authService, "superadmin", "admin"))
+	// Inbox Persetujuan Hapus Pengeluaran:
+	// - Kasir / Super-Kasir / Super-Subkasir bisa mengajukan hapus pengeluaran (masuk Inbox Pending)
+	// - Admin & Super Admin langsung auto-approve serta berwenang menyetujui / menolak pengajuan
+	app.Get("/api/expenses/delete-requests", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir", "akuntan"))
+	app.Post("/api/expenses/delete-requests", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Post("/api/expenses/delete-requests/:reqId/approve", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/expenses/delete-requests/:reqId/reject", http.RequireRoles(authService, "superadmin", "admin"))
+	app.Post("/api/expenses/delete-requests/:reqId/cancel", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
+	app.Delete("/api/expenses/:id", http.RequireRoles(authService, "superadmin", "admin", "super-kasir", "super-subkasir", "kasir"))
 	// Inbox Persetujuan Hapus Penjualan & Retur:
 	// - Kasir / Super-Kasir / Super-Subkasir bisa mengajukan hapus penjualan & retur (masuk Inbox Pending)
 	// - Admin & Super Admin langsung auto-approve serta berwenang menyetujui / menolak pengajuan

@@ -25,6 +25,13 @@ func IsAutoApproveEditRole(role string) bool {
 	return norm == "superadmin" || norm == "admin"
 }
 
+// RequiresProductEditReason mengembalikan true untuk role kasir & super-kasir (serta super-subkasir)
+// yang diwajibkan mengisi alasan / catatan perubahan saat mengajukan edit master produk.
+func RequiresProductEditReason(role string) bool {
+	norm := normalizeEditRole(role)
+	return norm == "kasir" || norm == "superkasir" || norm == "supersubkasir"
+}
+
 // CanEditAllStockLocations mengembalikan true untuk Admin & Super Admin yang berhak mengubah stok di semua 5 toko & gudang.
 // Role di bawah admin hanya boleh mengubah Stok Global dan stok di lokasi tokonya sendiri.
 func CanEditAllStockLocations(role string) bool {
@@ -622,6 +629,11 @@ func (s *ProductService) CreateOrApplyEditRequest(productID uint, payload domain
 			return errors.New("tidak ada perubahan data produk yang diajukan")
 		}
 
+		cleanReason := strings.TrimSpace(payload.Reason)
+		if RequiresProductEditReason(actor.Role) && len(cleanReason) < 3 {
+			return errors.New("alasan / catatan perubahan wajib diisi untuk Kasir dan Super-Kasir (minimal 3 karakter)")
+		}
+
 		oldJSON, _ := json.Marshal(oldSnap)
 		newJSON, _ := json.Marshal(newSnap)
 		diffJSON, _ := json.Marshal(diffs)
@@ -644,7 +656,7 @@ func (s *ProductService) CreateOrApplyEditRequest(productID uint, payload domain
 			ProductNama:         oldSnap.Nama,
 			Status:              "Pending",
 			IsAutoApproved:      false,
-			Reason:              strings.TrimSpace(payload.Reason),
+			Reason:              cleanReason,
 			OldDataJSON:         string(oldJSON),
 			NewDataJSON:         string(newJSON),
 			ChangedFieldsJSON:   string(diffJSON),
